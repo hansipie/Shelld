@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Shelld is a persistent shell daemon project in Rust. The daemon maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
+Shelld is a persistent shell daemon project in C++. The daemon maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
 
 ## Target Architecture
 
@@ -16,18 +16,17 @@ Shelld is a persistent shell daemon project in Rust. The daemon maintains shell 
                     └──────────────────┘
 ```
 
-## Planned Tech Stack
+## Tech Stack
 
-- **tokio**: Async runtime
-- **portable-pty**: PTY management (cross-platform)
-- **tonic** (gRPC) or **axum** (HTTP REST): API layer
-- **serde**: Message serialization
-- **nix**: Unix API (signals, permissions)
+- **C++17**: Modern C++ standard
+- **std::thread / std::mutex**: Concurrency primitives
+- **std::shared_ptr**: Shared ownership (equivalent to Rust's Arc)
+- **Unix sockets**: Local IPC via sys/socket.h
+- **popen/fork+exec**: Process execution (PTY support planned)
 
 ## Key Design Decisions
 
-- Unix socket for local communication (fast, secure via FS permissions- **Address**: 43 rue de la Roseraie, 92360 Meudon, France
-)
+- Unix socket for local communication (fast, secure via FS permissions)
 - PTY support required for interactive programs (vim, less, etc.)
 - Real-time streaming of output (not buffered until command completion)
 - Multiple independent sessions in parallel
@@ -40,22 +39,60 @@ Shelld is a persistent shell daemon project in Rust. The daemon maintains shell 
 
 ## Build Commands
 
-Once the project is initialized:
 ```bash
-cargo build           # Build
-cargo test            # Run tests
-cargo clippy          # Linting
-cargo run             # Run daemon
+# With CMake
+cd src
+mkdir build && cd build
+cmake ..
+make
+
+# Direct compilation
+cd src
+g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
+    main.cpp Daemon.cpp Session.cpp UnixSocket.cpp -pthread
+
+# Run daemon
+./shelld
+```
+
+## Testing
+
+```bash
+# Create a session
+echo "CREATE mysession" | nc -U /tmp/shelld.sock
+
+# List sessions
+echo "LIST" | nc -U /tmp/shelld.sock
+
+# Execute command
+echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
+
+# Show help
+echo "HELP" | nc -U /tmp/shelld.sock
+
+# Stop daemon
+echo "EXIT" | nc -U /tmp/shelld.sock
 ```
 
 ## Development Notes
 
-- Prefer `Result<T, E>` over panics for error handling
-- Use `Arc<Mutex<>>` for shared state between sessions
+- Prefer exceptions or std::optional over raw error codes
+- Use `std::shared_ptr` with `std::mutex` for shared state between sessions
+- Use RAII for resource management (sockets, file descriptors)
 - Authentication via Unix socket UID verification as minimum
+
+## Project Structure
+
+```
+src/
+├── CMakeLists.txt      # Build configuration
+├── main.cpp            # Entry point
+├── Daemon.hpp/cpp      # Main daemon class
+├── Session.hpp/cpp     # Shell session management
+└── UnixSocket.hpp/cpp  # Unix socket wrapper (RAII)
+```
 
 ## Language
 
 - English is the main language for this application.
 - Documentation must be written in English
-

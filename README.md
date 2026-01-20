@@ -1,15 +1,15 @@
 # Shelld
 
-A persistent shell daemon written in Rust. Shelld maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
+A persistent shell daemon written in C++. Shelld maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
 
 ## Features
 
 - **Persistent sessions**: Maintains context (environment variables, current directory) between commands
 - **Multiple sessions**: Several independent shells running in parallel
-- **PTY support**: Compatible with interactive programs (vim, less, htop, etc.)
-- **Real-time streaming**: Output sent as it happens, not only at the end
-- **Signal handling**: Send SIGINT, SIGTERM to running processes
-- **Configurable timeout**: Execution time limit per command
+- **PTY support**: Compatible with interactive programs (vim, less, htop, etc.) *(planned)*
+- **Real-time streaming**: Output sent as it happens, not only at the end *(planned)*
+- **Signal handling**: Send SIGINT, SIGTERM to running processes *(planned)*
+- **Configurable timeout**: Execution time limit per command *(planned)*
 
 ## Architecture
 
@@ -30,16 +30,20 @@ A persistent shell daemon written in Rust. Shelld maintains shell sessions that 
 
 ## Installation
 
-```bash
-cargo install shelld
-```
-
-Or from source:
+From source:
 
 ```bash
 git clone https://github.com/hansipie/shelld.git
-cd shelld
-cargo build --release
+cd shelld/src
+
+# With CMake
+mkdir build && cd build
+cmake ..
+make
+
+# Or direct compilation
+g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
+    main.cpp Daemon.cpp Session.cpp UnixSocket.cpp -pthread
 ```
 
 ## Usage
@@ -47,52 +51,55 @@ cargo build --release
 ### Start the daemon
 
 ```bash
-# Via Unix socket (default)
-shelld --socket /tmp/shelld.sock
-
-# Via TCP
-shelld --tcp 127.0.0.1:9000
+./shelld
+# Listening on /tmp/shelld.sock
 ```
 
-### API Example
+### Commands
 
-```json
-// Create a session
-POST /sessions
-{"shell": "/bin/bash"}
+```bash
+# Show available commands
+echo "HELP" | nc -U /tmp/shelld.sock
 
-// Execute a command
-POST /sessions/{id}/exec
-{
-  "command": "ls -la",
-  "timeout_ms": 5000,
-  "env": {"DEBUG": "1"}
-}
+# Create a session
+echo "CREATE mysession" | nc -U /tmp/shelld.sock
 
-// Response
-{
-  "session_id": "abc123",
-  "stdout": "total 42\ndrwxr-xr-x...",
-  "stderr": "",
-  "exit_code": 0,
-  "duration_ms": 23
-}
+# List sessions
+echo "LIST" | nc -U /tmp/shelld.sock
+
+# Execute a command
+echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
+
+# Destroy a session
+echo "DESTROY mysession" | nc -U /tmp/shelld.sock
+
+# Stop the daemon
+echo "EXIT" | nc -U /tmp/shelld.sock
 ```
+
+### Protocol
+
+Simple text-based protocol over Unix socket:
+
+| Command | Description |
+|---------|-------------|
+| `CREATE <name>` | Create a new session |
+| `LIST` | List all active sessions |
+| `EXEC <name> <cmd>` | Execute command in session |
+| `DESTROY <name>` | Destroy a session |
+| `HELP` | Show available commands |
+| `EXIT` | Stop the daemon |
 
 ## Configuration
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `--socket` | Unix socket path | `/run/user/$UID/shelld.sock` |
-| `--tcp` | TCP address (disables Unix socket) | - |
-| `--shell` | Default shell | `$SHELL` or `/bin/sh` |
-| `--timeout` | Default timeout (ms) | 30000 |
+| Socket path | Unix socket location | `/tmp/shelld.sock` |
 
 ## Security
 
-- **Unix socket**: Filesystem permissions, client UID verification
-- **TCP**: TLS support recommended for production
-- **Authentication**: Tokens or client certificates (mTLS)
+- **Unix socket**: Filesystem permissions control access
+- **Client UID verification**: Planned feature
 
 ## Similar Projects
 
