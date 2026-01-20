@@ -37,14 +37,19 @@ std::optional<std::string> Session::execute(const std::string& command) {
 
     full_command += command + " 2>&1";
 
+    // DEBUG: afficher la commande à exécuter
+    std::fprintf(stderr, "[DEBUG] Session '%s' executing: %s\n", name_.c_str(), full_command.c_str());
+
     // Exécuter via popen (simplifié - en production, utiliser fork/exec ou PTY)
     std::array<char, 4096> buffer;
     std::string result;
 
     // Équivalent de Result<T, E> - on utilise optional pour simplifier
-    std::unique_ptr<FILE, decltype(&pclose)> pipe(
+    // Utiliser un deleter personnalisé pour éviter les problèmes d'attributs avec decltype
+    auto pipe_deleter = [](FILE* fp) { if (fp) pclose(fp); };
+    std::unique_ptr<FILE, decltype(pipe_deleter)> pipe(
         popen(full_command.c_str(), "r"),
-        pclose
+        pipe_deleter
     );
 
     if (!pipe) {
