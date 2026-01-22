@@ -9,7 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(SOURCES
     main.cpp
     Daemon.cpp
-    Session.cpp
+    PTYSession.cpp
     UnixSocket.cpp
 )
 

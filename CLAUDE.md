@@ -22,15 +22,17 @@ Shelld is a persistent shell daemon project in C++. The daemon maintains shell s
 - **std::thread / std::mutex**: Concurrency primitives
 - **std::shared_ptr**: Shared ownership (equivalent to Rust's Arc)
 - **Unix sockets**: Local IPC via sys/socket.h
-- **popen/fork+exec**: Process execution (PTY support planned)
+- **PTY (Pseudo-Terminal)**: Full interactive program support via posix_openpt/fork/exec
 
 ## Key Design Decisions
 
 - Unix socket for local communication (fast, secure via FS permissions)
-- PTY support required for interactive programs (vim, less, etc.)
-- Real-time streaming of output (not buffered until command completion)
-- Multiple independent sessions in parallel
-- Session state persistence (env vars, working directory)
+- PTY-based sessions for interactive programs (vim, less, htop) and full shell behavior
+- Asynchronous reader thread per session for non-blocking output capture
+- Multiple independent sessions in parallel with thread-safe management
+- Session state persistence (env vars, working directory) tracked by parsing command output
+- Unique markers for command output delimitation and reliable working directory updates
+- ANSI code stripping for clean output processing
 
 ## Reference Projects
 
@@ -40,19 +42,23 @@ Shelld is a persistent shell daemon project in C++. The daemon maintains shell s
 ## Build Commands
 
 ```bash
-# With CMake
+# With CMake (recommended)
 cd src
-mkdir build && cd build
+mkdir -p build && cd build
 cmake ..
 make
 
-# Direct compilation
+# Or direct compilation
 cd src
 g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
-    main.cpp Daemon.cpp Session.cpp UnixSocket.cpp -pthread
+    main.cpp Daemon.cpp PTYSession.cpp UnixSocket.cpp -pthread
 
 # Run daemon
-./shelld
+./build/shelld          # if built with CMake
+./shelld                # if built directly
+
+# Custom socket path
+./shelld /tmp/custom.sock
 ```
 
 ## Testing
@@ -78,8 +84,13 @@ echo "EXIT" | nc -U /tmp/shelld.sock
 
 - Prefer exceptions or std::optional over raw error codes
 - Use `std::shared_ptr` with `std::mutex` for shared state between sessions
-- Use RAII for resource management (sockets, file descriptors)
-- Authentication via Unix socket UID verification as minimum
+- Use RAII for resource management (sockets, file descriptors, PTY masters)
+- PTY reader threads use select() with timeouts for responsive shutdown
+- Command markers (`__SHELLD_START_*__`, `__SHELLD_END_*__`) ensure reliable output parsing
+- Working directory tracked via `__PWD__:$(pwd)` injection after each command
+- ANSI escape sequences stripped automatically in reader thread
+- Signal handling: SIGPIPE ignored to prevent daemon crashes on client disconnection
+- SIGCHLD handler reaps zombie processes from terminated sessions
 
 ## Project Structure
 

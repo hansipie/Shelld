@@ -2,7 +2,10 @@
 #include <iostream>
 #include <sstream>
 #include <cstring>
+#include <cerrno>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/socket.h>
 
 namespace shelld {
 
@@ -13,6 +16,17 @@ Daemon::Daemon(const std::string& socket_path)
 
 Daemon::~Daemon() {
     stop();
+
+    // Wait for all handler threads to finish
+    {
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        for (auto& t : client_handlers_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        client_handlers_.clear();
+    }
 }
 
 void Daemon::run() {
@@ -22,6 +36,9 @@ void Daemon::run() {
     std::cout << "Daemon listening..." << std::endl;
 
     while (running_) {
+        // Periodically cleanup finished handlers
+        cleanup_finished_handlers();
+
         int client_fd = socket_->accept_client();
         if (client_fd < 0) {
             if (running_) {
@@ -30,15 +47,39 @@ void Daemon::run() {
             continue;
         }
 
-        // TODO: Gérer dans un thread séparé pour le parallélisme
-        handle_client(client_fd);
-        close(client_fd);
+        // Wait if too many active handlers
+        while (active_handlers_ >= MAX_HANDLERS && running_) {
+            cleanup_finished_handlers();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        if (!running_) {
+            close(client_fd);
+            break;
+        }
+
+        // Spawn handler thread
+        {
+            std::lock_guard<std::mutex> lock(handlers_mutex_);
+            active_handlers_++;
+            client_handlers_.emplace_back([this, client_fd]() {
+                handle_client(client_fd);
+                close(client_fd);
+                active_handlers_--;
+            });
+        }
     }
 }
 
 void Daemon::stop() {
     running_ = false;
     socket_->close();
+}
+
+void Daemon::cleanup_finished_handlers() {
+    // Note: std::thread doesn't have a way to check if finished without joining.
+    // For simplicity, we don't actively clean up here - threads are joined in destructor.
+    // A more sophisticated approach would use std::async with std::future.
 }
 
 void Daemon::handle_client(int client_fd) {
@@ -61,8 +102,15 @@ void Daemon::process_command(int client_fd, const std::string& command) {
     if (action == "CREATE") {
         std::string name;
         iss >> name;
-        auto session = create_session(name);
-        response = session ? "OK: Session created\n" : "ERROR: Session exists\n";
+
+        if (name.empty()) {
+            response = "ERROR: Session name required\n";
+        } else if (!validate_session_name(name)) {
+            response = "ERROR: Invalid session name (use alphanumeric, underscore, hyphen only, max 64 chars)\n";
+        } else {
+            auto session = create_session(name);
+            response = session ? "OK: Session created\n" : "ERROR: Session exists or creation failed\n";
+        }
     }
     else if (action == "LIST") {
         auto names = list_sessions();
@@ -77,10 +125,54 @@ void Daemon::process_command(int client_fd, const std::string& command) {
         std::string cmd;
         std::getline(iss, cmd);
 
+        // Trim leading whitespace from command
+        size_t start = cmd.find_first_not_of(" \t");
+        if (start != std::string::npos) {
+            cmd = cmd.substr(start);
+        }
+
         auto session = get_session(session_name);
         if (session) {
             auto result = session->execute(cmd);
             response = result.value_or("ERROR: Execution failed\n");
+        } else {
+            response = "ERROR: Session not found\n";
+        }
+    }
+    else if (action == "INTERRUPT") {
+        std::string session_name;
+        iss >> session_name;
+
+        auto session = get_session(session_name);
+        if (session) {
+            if (session->send_signal(SIGINT)) {
+                response = "OK: Signal sent\n";
+            } else {
+                response = "ERROR: Failed to send signal\n";
+            }
+        } else {
+            response = "ERROR: Session not found\n";
+        }
+    }
+    else if (action == "SETENV") {
+        std::string session_name, key, value;
+        iss >> session_name >> key;
+        std::getline(iss, value);
+
+        // Trim leading whitespace from value
+        size_t start = value.find_first_not_of(" \t");
+        if (start != std::string::npos) {
+            value = value.substr(start);
+        }
+
+        auto session = get_session(session_name);
+        if (session) {
+            try {
+                session->set_env(key, value);
+                response = "OK: Environment variable set\n";
+            } catch (const std::invalid_argument& e) {
+                response = "ERROR: " + std::string(e.what()) + "\n";
+            }
         } else {
             response = "ERROR: Session not found\n";
         }
@@ -92,16 +184,21 @@ void Daemon::process_command(int client_fd, const std::string& command) {
     }
     else if (action == "HELP") {
         response = "Available commands:\n"
-                   "  CREATE <name>       - Create a new session\n"
-                   "  LIST                - List all active sessions\n"
-                   "  EXEC <name> <cmd>   - Execute command in session\n"
-                   "  DESTROY <name>      - Destroy a session\n"
-                   "  HELP                - Show this help message\n"
-                   "  EXIT                - Stop the daemon\n";
+                   "  CREATE <name>           - Create a new PTY session\n"
+                   "  LIST                    - List all active sessions\n"
+                   "  EXEC <name> <cmd>       - Execute command in session\n"
+                   "  INTERRUPT <name>        - Send SIGINT (Ctrl+C) to session\n"
+                   "  SETENV <name> <k> <v>   - Set environment variable\n"
+                   "  DESTROY <name>          - Destroy a session\n"
+                   "  HELP                    - Show this help message\n"
+                   "  EXIT                    - Stop the daemon\n";
     }
     else if (action == "EXIT") {
         response = "Daemon shutting down...\n";
-        write(client_fd, response.c_str(), response.size());
+        ssize_t written = write(client_fd, response.c_str(), response.size());
+        if (written < 0 && errno != EPIPE && errno != ECONNRESET) {
+            std::fprintf(stderr, "[WARNING] Write to client failed: %s\n", strerror(errno));
+        }
         stop();
         return;
     }
@@ -109,28 +206,49 @@ void Daemon::process_command(int client_fd, const std::string& command) {
         response = "ERROR: Unknown command. Use HELP for available commands.\n";
     }
 
-    write(client_fd, response.c_str(), response.size());
+    // Write response to client with error handling
+    ssize_t written = write(client_fd, response.c_str(), response.size());
+    if (written < 0) {
+        // Client disconnected or other error - log but don't crash
+        // EPIPE and ECONNRESET are expected when client disconnects early (e.g., timeout)
+        if (errno != EPIPE && errno != ECONNRESET) {
+            std::fprintf(stderr, "[WARNING] Write to client failed: %s\n", strerror(errno));
+        }
+        return;  // Don't attempt shutdown() if write failed
+    }
+
+    // Only shutdown if write succeeded
+    shutdown(client_fd, SHUT_WR);  // Signal client that response is complete
 }
 
-std::shared_ptr<Session> Daemon::create_session(const std::string& name) {
-    // Équivalent de: let mut sessions = self.sessions.lock().unwrap();
+std::shared_ptr<PTYSession> Daemon::create_session(const std::string& name) {
+    // Validate session name
+    if (!validate_session_name(name)) {
+        return nullptr;
+    }
+
     std::lock_guard<std::mutex> lock(sessions_mutex_);
 
     if (sessions_.count(name) > 0) {
         return nullptr;
     }
 
-    auto session = std::make_shared<Session>(name);
-    sessions_[name] = session;
-    return session;
+    try {
+        auto session = std::make_shared<PTYSession>(name);
+        sessions_[name] = session;
+        return session;
+    } catch (const std::exception& e) {
+        std::cerr << "Failed to create session '" << name << "': " << e.what() << std::endl;
+        return nullptr;
+    }
 }
 
-std::shared_ptr<Session> Daemon::get_session(const std::string& name) {
+std::shared_ptr<PTYSession> Daemon::get_session(const std::string& name) {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
 
     auto it = sessions_.find(name);
     if (it != sessions_.end()) {
-        return it->second;  // Retourne un shared_ptr (comme Arc::clone)
+        return it->second;
     }
     return nullptr;
 }
