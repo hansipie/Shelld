@@ -63,6 +63,8 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
 
 ## Testing
 
+### Synchronous Commands
+
 ```bash
 # Create a session
 echo "CREATE mysession" | nc -U /tmp/shelld.sock
@@ -70,7 +72,7 @@ echo "CREATE mysession" | nc -U /tmp/shelld.sock
 # List sessions
 echo "LIST" | nc -U /tmp/shelld.sock
 
-# Execute command
+# Execute command (sync, 30s timeout)
 echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
 
 # Show help
@@ -78,6 +80,34 @@ echo "HELP" | nc -U /tmp/shelld.sock
 
 # Stop daemon
 echo "EXIT" | nc -U /tmp/shelld.sock
+```
+
+### Asynchronous Commands (for long-running operations)
+
+```bash
+# Start an async job (returns job ID)
+echo "EXEC_ASYNC mysession 'sleep 10 && echo Done'" | nc -U /tmp/shelld.sock
+# Output: OK: Job 1
+
+# Check job status
+echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+# Output: RUNNING elapsed_ms=5234
+
+# Get partial output (while job is running)
+echo "JOB_OUTPUT mysession 1 partial" | nc -U /tmp/shelld.sock
+
+# Get final output (after job completes)
+echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
+# Output: Done
+
+# List all jobs in session
+echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
+
+# Cancel a running job
+echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
+
+# Cleanup finished job
+echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
 ```
 
 ## Development Notes
@@ -111,11 +141,18 @@ src/
 - **Key Components**:
   - PTY master/slave pair created via `posix_openpt`
   - Forked bash process (`--norc --noprofile`) attached to PTY slave
-  - Asynchronous reader thread continuously consuming PTY output
-  - Ring buffer (max 1000 entries) for output storage
+  - **Reader thread**: Continuously consumes PTY output into ring buffer (max 1000 entries)
+  - **Job monitor thread**: Checks async job completion every 500ms
   - Command execution uses unique markers for output delimitation
-- **Thread Safety**: All public methods are thread-safe via `state_mutex_` and `output_mutex_`
+  - Job tracking via `std::unordered_map<uint64_t, Job>`
+- **Thread Safety**:
+  - All public methods are thread-safe via `state_mutex_` and `output_mutex_`
+  - Job operations protected by `jobs_mutex_`
+  - Atomic counters for command and job IDs
 - **Lifecycle**: Created on-demand, destroyed when session is destroyed or bash exits
+- **API**:
+  - **Synchronous**: `execute()` - blocks until completion (30s timeout)
+  - **Asynchronous**: `start_job()`, `get_job_state()`, `get_job_info()`, `get_job_output()`, `cancel_job()`, `list_jobs()`, `cleanup_job()`
 
 ### Daemon Class
 - **Purpose**: Manages Unix socket listener and session collection
@@ -123,9 +160,13 @@ src/
   - One thread per client connection (max 10 concurrent handlers)
   - Session map protected by `sessions_mutex_`
   - Uses `std::shared_ptr<PTYSession>` for safe concurrent access
-- **Commands**: CREATE, LIST, EXEC, DESTROY, HELP, EXIT
+- **Commands**:
+  - **Session Management**: CREATE, LIST, DESTROY, HELP, EXIT
+  - **Synchronous Execution**: EXEC (30s timeout)
+  - **Asynchronous Execution**: EXEC_ASYNC, JOB_STATUS, JOB_OUTPUT, JOB_LIST, JOB_CANCEL, JOB_CLEANUP
+  - **Other**: INTERRUPT, SETENV
 
-### Command Execution Flow
+### Command Execution Flow (Synchronous)
 1. Client sends `EXEC <session> <command>` via Unix socket
 2. Daemon retrieves session from map (thread-safe)
 3. PTYSession writes command with markers to PTY master
@@ -133,6 +174,25 @@ src/
 5. Execute method waits for end marker (30s timeout)
 6. Output extracted between markers, cleaned, and returned
 7. Working directory updated from `__PWD__:` marker
+
+### Async Job Execution Flow
+1. Client sends `EXEC_ASYNC <session> <command>` via Unix socket
+2. Daemon creates a Job object with unique ID and markers
+3. Command sent to PTY, job registered in tracking map
+4. Client receives job ID immediately (non-blocking)
+5. Job monitor thread checks for completion every 500ms
+6. Client polls with `JOB_STATUS` to check progress
+7. Client retrieves output with `JOB_OUTPUT` (partial or final)
+8. Completed jobs auto-cleanup after 1 hour
+
+**Job States**: RUNNING, COMPLETED, FAILED, TIMEOUT, CANCELLED
+
+**Key Features**:
+- Multiple concurrent jobs per session supported
+- Configurable timeout (default: 10 minutes)
+- Pseudo-streaming via partial output polling
+- Thread-safe job tracking with `jobs_mutex_`
+- SIGINT support for cancellation
 
 ## Important Implementation Details
 
@@ -163,12 +223,15 @@ src/
 
 ## Known Limitations
 
-- No streaming output support (output buffered until command completion)
-- No interactive stdin (cannot respond to prompts from commands)
-- No signal forwarding to running commands (Ctrl+C not implemented)
-- Working directory tracking requires parsing, not foolproof
-- Limited to 10 concurrent client connections
-- No authentication (relies on Unix socket filesystem permissions)
+- **Synchronous EXEC**: 30-second hard timeout, blocks until completion
+- **Async jobs**: Pseudo-streaming only (polling-based, not real-time)
+- **No interactive stdin**: Cannot respond to prompts from commands
+- **Cancellation**: SIGINT sent to entire session (may affect multiple jobs)
+- **Memory**: All job output stored in RAM until completion or cleanup
+- **Working directory tracking**: Requires parsing, not foolproof
+- **Connection limits**: Max 10 concurrent client connections
+- **Authentication**: Relies solely on Unix socket filesystem permissions
+- **Job persistence**: Jobs lost on daemon restart (no disk persistence)
 
 ## Language
 

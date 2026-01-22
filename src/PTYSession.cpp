@@ -189,6 +189,9 @@ PTYSession::PTYSession(const std::string& name)
     running_ = true;
     reader_thread_ = std::make_unique<std::thread>(&PTYSession::reader_thread_func, this);
 
+    // Start job monitor thread
+    job_monitor_thread_ = std::make_unique<std::thread>(&PTYSession::job_monitor_thread_func, this);
+
     // Give bash a moment to start
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -205,6 +208,11 @@ PTYSession::~PTYSession() {
     // Join reader thread
     if (reader_thread_ && reader_thread_->joinable()) {
         reader_thread_->join();
+    }
+
+    // Join job monitor thread
+    if (job_monitor_thread_ && job_monitor_thread_->joinable()) {
+        job_monitor_thread_->join();
     }
 
     // Terminate bash process
@@ -515,6 +523,242 @@ bool PTYSession::is_alive() const {
     // Use kill with signal 0 to check if process exists (non-destructive)
     // This doesn't actually send a signal, just checks if we can signal the process
     return kill(bash_pid_, 0) == 0;
+}
+
+// Async job execution API implementation
+
+uint64_t PTYSession::start_job(const std::string& command, std::chrono::milliseconds timeout) {
+    if (!is_alive()) {
+        throw std::runtime_error("Session not alive");
+    }
+
+    // Generate unique job ID and markers
+    uint64_t job_id = ++job_counter_;
+    std::string start_marker = "__SHELLD_START_" + std::to_string(job_id) + "__";
+    std::string end_marker = "__SHELLD_END_" + std::to_string(job_id) + "__";
+
+    // Create job object
+    Job job;
+    job.id = job_id;
+    job.command = command;
+    job.state = JobState::RUNNING;
+    job.start_time = std::chrono::steady_clock::now();
+    job.start_marker = start_marker;
+    job.end_marker = end_marker;
+    job.output_ready = false;
+    job.timeout = timeout;
+
+    // Register job in tracking map
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        jobs_[job_id] = job;
+    }
+
+    // Compose and send command to PTY (same format as execute())
+    std::string full_cmd =
+        "echo '" + start_marker + "'\n" +
+        command + "\n" +
+        "echo '" + end_marker + "'\n" +
+        "echo '__PWD__:'$(pwd)\n";
+
+    std::fprintf(stderr, "[DEBUG] PTYSession '%s' starting job %lu: %s\n",
+                 name_.c_str(), job_id, command.c_str());
+
+    // Write command to PTY
+    ssize_t written = write(master_fd_, full_cmd.c_str(), full_cmd.size());
+    if (written < 0) {
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        jobs_.erase(job_id);
+        throw std::runtime_error("Failed to write command to PTY: " + std::string(strerror(errno)));
+    }
+
+    return job_id;
+}
+
+std::optional<JobState> PTYSession::get_job_state(uint64_t job_id) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    auto it = jobs_.find(job_id);
+    if (it != jobs_.end()) {
+        return it->second.state;
+    }
+    return std::nullopt;
+}
+
+std::optional<JobInfo> PTYSession::get_job_info(uint64_t job_id) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    auto it = jobs_.find(job_id);
+    if (it == jobs_.end()) {
+        return std::nullopt;
+    }
+
+    const Job& job = it->second;
+    JobInfo info;
+    info.id = job.id;
+    info.command = job.command;
+    info.state = job.state;
+
+    // Calculate elapsed time
+    auto end_time = (job.state == JobState::RUNNING) ?
+        std::chrono::steady_clock::now() : job.end_time;
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - job.start_time);
+    info.elapsed_ms = static_cast<uint64_t>(elapsed.count());
+    info.has_output = !job.accumulated_output.empty();
+
+    return info;
+}
+
+std::optional<std::string> PTYSession::get_job_output(uint64_t job_id, bool partial) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    auto it = jobs_.find(job_id);
+    if (it == jobs_.end()) {
+        return std::nullopt;
+    }
+
+    const Job& job = it->second;
+
+    // If not requesting partial output, only return for finished jobs
+    if (!partial && job.state == JobState::RUNNING) {
+        return std::nullopt;
+    }
+
+    return job.accumulated_output;
+}
+
+bool PTYSession::cancel_job(uint64_t job_id) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    auto it = jobs_.find(job_id);
+    if (it == jobs_.end()) {
+        return false;
+    }
+
+    if (it->second.state == JobState::RUNNING) {
+        // Send SIGINT to bash process group
+        send_signal(SIGINT);
+
+        it->second.state = JobState::CANCELLED;
+        it->second.end_time = std::chrono::steady_clock::now();
+        it->second.output_ready = true;
+
+        std::fprintf(stderr, "[DEBUG] PTYSession '%s' cancelled job %lu\n",
+                     name_.c_str(), job_id);
+        return true;
+    }
+
+    return false;
+}
+
+std::vector<uint64_t> PTYSession::list_jobs() {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+
+    std::vector<uint64_t> job_ids;
+    job_ids.reserve(jobs_.size());
+
+    for (const auto& [id, job] : jobs_) {
+        job_ids.push_back(id);
+    }
+
+    return job_ids;
+}
+
+bool PTYSession::cleanup_job(uint64_t job_id) {
+    std::lock_guard<std::mutex> lock(jobs_mutex_);
+    return jobs_.erase(job_id) > 0;
+}
+
+void PTYSession::job_monitor_thread_func() {
+    while (running_) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+        std::lock_guard<std::mutex> jobs_lock(jobs_mutex_);
+
+        // Check each running job for completion
+        for (auto& [job_id, job] : jobs_) {
+            if (job.state == JobState::RUNNING) {
+                check_job_completion(job);
+            }
+        }
+
+        // Auto-cleanup jobs completed more than 1 hour ago
+        auto now = std::chrono::steady_clock::now();
+        for (auto it = jobs_.begin(); it != jobs_.end(); ) {
+            if (it->second.state != JobState::RUNNING &&
+                std::chrono::duration_cast<std::chrono::hours>(now - it->second.end_time).count() >= 1) {
+                std::fprintf(stderr, "[DEBUG] PTYSession '%s' auto-cleanup job %lu\n",
+                             name_.c_str(), it->first);
+                it = jobs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+void PTYSession::check_job_completion(Job& job) {
+    // Note: jobs_mutex_ is already locked by caller
+
+    // Build accumulated output from output buffer
+    std::string accumulated;
+    {
+        std::lock_guard<std::mutex> output_lock(output_mutex_);
+        for (const auto& chunk : output_buffer_) {
+            accumulated += chunk;
+        }
+    }
+
+    // Look for start marker
+    size_t start_pos = accumulated.find(job.start_marker);
+    if (start_pos == std::string::npos) {
+        // Start marker not yet found, keep waiting
+        return;
+    }
+
+    // Extract everything from start marker onwards
+    size_t content_start = start_pos + job.start_marker.length();
+    if (content_start < accumulated.length() && accumulated[content_start] == '\n') {
+        content_start++;
+    }
+
+    // Store partial output (for JOB_OUTPUT partial queries)
+    job.accumulated_output = accumulated.substr(content_start);
+
+    // Look for end marker
+    size_t end_pos = job.accumulated_output.find(job.end_marker);
+    if (end_pos != std::string::npos) {
+        // Command completed!
+        job.accumulated_output = job.accumulated_output.substr(0, end_pos);
+
+        // Clean output: remove echo of command (first line) and trailing newlines
+        size_t first_newline = job.accumulated_output.find('\n');
+        if (first_newline != std::string::npos) {
+            job.accumulated_output = job.accumulated_output.substr(first_newline + 1);
+        }
+        if (!job.accumulated_output.empty() && job.accumulated_output.back() == '\n') {
+            job.accumulated_output.pop_back();
+        }
+
+        job.state = JobState::COMPLETED;
+        job.end_time = std::chrono::steady_clock::now();
+        job.output_ready = true;
+
+        std::fprintf(stderr, "[DEBUG] PTYSession '%s' job %lu completed\n",
+                     name_.c_str(), job.id);
+
+        // Parse PWD update from full accumulated output
+        parse_pwd_update(accumulated);
+        return;
+    }
+
+    // Check for timeout
+    auto elapsed = std::chrono::steady_clock::now() - job.start_time;
+    if (elapsed >= job.timeout) {
+        job.state = JobState::TIMEOUT;
+        job.end_time = std::chrono::steady_clock::now();
+        job.output_ready = true;
+
+        std::fprintf(stderr, "[DEBUG] PTYSession '%s' job %lu timed out\n",
+                     name_.c_str(), job.id);
+    }
 }
 
 } // namespace shelld

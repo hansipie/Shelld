@@ -1,0 +1,1103 @@
+# Asynchronous Command Execution - Complete Guide
+
+This document provides a comprehensive guide to Shelld's asynchronous command execution system, which enables running long-duration commands without blocking the client connection.
+
+---
+
+## Table of Contents
+
+1. [Theoretical Overview](#theoretical-overview)
+2. [Architecture & Design](#architecture--design)
+3. [Command Reference](#command-reference)
+4. [Practical Examples](#practical-examples)
+5. [Best Practices](#best-practices)
+6. [Troubleshooting](#troubleshooting)
+
+---
+
+## Theoretical Overview
+
+### The Problem
+
+The synchronous `EXEC` command has fundamental limitations:
+- **30-second hard timeout**: Commands exceeding this duration fail
+- **Blocking connection**: Client must stay connected during entire execution
+- **No progress visibility**: Cannot check command status while running
+- **Resource waste**: Network connection held open unnecessarily
+
+### The Solution: Background Jobs with Polling
+
+Shelld's async system implements a **job queue pattern** with the following characteristics:
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     ASYNC JOB LIFECYCLE                          │
+└─────────────────────────────────────────────────────────────────┘
+
+  Client                    Daemon                     PTYSession
+    │                         │                            │
+    │  EXEC_ASYNC cmd        │                            │
+    ├────────────────────────>│                            │
+    │                         │  start_job()               │
+    │                         ├───────────────────────────>│
+    │                         │                            │
+    │                         │  <creates Job object>      │
+    │                         │  <sends cmd to PTY>        │
+    │                         │                            │
+    │  OK: Job 42            │                            │
+    │<────────────────────────┤                            │
+    │                         │                            │
+    │ [disconnects]           │                            │
+    │                         │                            │
+    │                         │    Job Monitor Thread      │
+    │                         │    ─────────────────       │
+    │                         │         (polls every 500ms)│
+    │                         │    ├──> check markers      │
+    │                         │    ├──> update state       │
+    │                         │    └──> accumulate output  │
+    │                         │                            │
+    │  [later...]             │                            │
+    │  JOB_STATUS 42          │                            │
+    ├────────────────────────>│                            │
+    │                         │  get_job_info()            │
+    │                         ├───────────────────────────>│
+    │  RUNNING elapsed=5234   │                            │
+    │<────────────────────────┤                            │
+    │                         │                            │
+    │  JOB_OUTPUT 42 partial  │                            │
+    ├────────────────────────>│                            │
+    │  [partial output...]    │                            │
+    │<────────────────────────┤                            │
+    │                         │                            │
+    │  [polling continues...] │                            │
+    │                         │                            │
+    │  JOB_STATUS 42          │                            │
+    ├────────────────────────>│                            │
+    │  COMPLETED elapsed=9876 │                            │
+    │<────────────────────────┤                            │
+    │                         │                            │
+    │  JOB_OUTPUT 42          │                            │
+    ├────────────────────────>│                            │
+    │  [complete output]      │                            │
+    │<────────────────────────┤                            │
+```
+
+### Key Concepts
+
+#### 1. Job States
+
+Every async job progresses through a state machine:
+
+```
+                    ┌──────────┐
+                    │ RUNNING  │ ←─ Initial state
+                    └────┬─────┘
+                         │
+        ┌────────────────┼────────────────┬──────────────┐
+        │                │                │              │
+        ▼                ▼                ▼              ▼
+  ┌──────────┐    ┌──────────┐    ┌──────────┐   ┌───────────┐
+  │COMPLETED │    │  TIMEOUT │    │ CANCELLED│   │  FAILED   │
+  └──────────┘    └──────────┘    └──────────┘   └───────────┘
+   (success)      (>timeout)      (SIGINT)        (error)
+```
+
+- **RUNNING**: Job currently executing
+- **COMPLETED**: Job finished successfully
+- **TIMEOUT**: Job exceeded configured timeout (default: 10 minutes)
+- **CANCELLED**: Job terminated by user via `JOB_CANCEL`
+- **FAILED**: Job encountered an error (currently unused, reserved for future)
+
+#### 2. Output Accumulation
+
+Output is captured continuously by the reader thread and stored in the job's `accumulated_output`:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                 OUTPUT BUFFER FLOW                       │
+└─────────────────────────────────────────────────────────┘
+
+PTY Output Stream
+      │
+      │  "line1\n"
+      │  "line2\n"
+      ▼
+┌──────────────┐
+│ Reader Thread│────> Ring Buffer (max 1000 entries)
+└──────────────┘              │
+                              │
+                              ▼
+                    ┌────────────────────┐
+                    │  Job Monitor Thread│
+                    └─────────┬──────────┘
+                              │
+                              │  (every 500ms)
+                              │
+                              ▼
+                    Search for markers:
+                    - __SHELLD_START_<id>__
+                    - __SHELLD_END_<id>__
+                              │
+                              ▼
+                    ┌──────────────────────┐
+                    │ Job.accumulated_output│
+                    └──────────────────────┘
+                              │
+                              │  Client polls via
+                              ▼  JOB_OUTPUT
+                         Client receives
+                         partial/full output
+```
+
+#### 3. Pseudo-Streaming
+
+Unlike true streaming (WebSocket, Server-Sent Events), this system uses **polling-based pseudo-streaming**:
+
+| Aspect | True Streaming | Pseudo-Streaming (Shelld) |
+|--------|----------------|---------------------------|
+| Latency | <10ms | 500ms - 2s (depends on poll interval) |
+| Server push | Yes | No (client pulls) |
+| Connection | Persistent | Multiple short-lived |
+| Complexity | High | Low |
+| Resource usage | 1 connection/job | 1 connection/poll |
+
+**Trade-off**: Pseudo-streaming is simpler to implement and doesn't require persistent connections, but has higher latency for real-time updates.
+
+---
+
+## Architecture & Design
+
+### Thread Model
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                  PTYSession Instance                     │
+│                                                          │
+│  ┌────────────────┐  ┌──────────────────┐              │
+│  │ Reader Thread  │  │ Job Monitor Thread│              │
+│  │                │  │                   │              │
+│  │ while(running) │  │ while(running)    │              │
+│  │   read PTY     │  │   sleep 500ms     │              │
+│  │   strip ANSI   │  │   for each job:   │              │
+│  │   push to buf  │  │     check_job()   │              │
+│  │   notify CV    │  │   auto-cleanup    │              │
+│  └────────────────┘  └──────────────────┘              │
+│          │                     │                         │
+│          ▼                     ▼                         │
+│  ┌──────────────┐     ┌───────────────┐                │
+│  │output_buffer_│     │   jobs_ map   │                │
+│  │  (deque)     │     │ <id -> Job>   │                │
+│  └──────────────┘     └───────────────┘                │
+│          │                     │                         │
+│          └─────────────────────┘                         │
+│                    │                                     │
+│                    ▼                                     │
+│            Protected by mutexes:                        │
+│            - output_mutex_                              │
+│            - jobs_mutex_                                │
+└─────────────────────────────────────────────────────────┘
+```
+
+### Data Structures
+
+#### Job Structure
+
+```cpp
+struct Job {
+    uint64_t id;                          // Unique job identifier
+    std::string command;                   // Original command string
+    JobState state;                        // Current state (enum)
+    std::chrono::steady_clock::time_point start_time;
+    std::chrono::steady_clock::time_point end_time;
+    std::string start_marker;              // "__SHELLD_START_<id>__"
+    std::string end_marker;                // "__SHELLD_END_<id>__"
+    std::string accumulated_output;        // Output captured so far
+    bool output_ready;                     // Flag for output availability
+    std::chrono::milliseconds timeout;     // Max execution time
+};
+```
+
+#### Job Tracking Map
+
+```
+jobs_ : std::unordered_map<uint64_t, Job>
+
+Example state:
+{
+  1: Job{id=1, state=COMPLETED, command="sleep 5", ...},
+  2: Job{id=2, state=RUNNING, command="npm run build", ...},
+  3: Job{id=3, state=TIMEOUT, command="long_task.sh", ...}
+}
+```
+
+### Marker-Based Output Parsing
+
+Commands are wrapped with unique markers for reliable output extraction:
+
+```bash
+# What the client sends:
+EXEC_ASYNC mysession npm run build
+
+# What actually gets executed in bash:
+echo '__SHELLD_START_42__'
+npm run build
+echo '__SHELLD_END_42__'
+echo '__PWD__:'$(pwd)
+
+# Output stream:
+__SHELLD_START_42__
+npm run build                  ← (echoed command, skipped)
+> building project...          ← (actual output)
+> build complete
+__SHELLD_END_42__
+__PWD__:/home/user/project
+
+# Parsed result stored in Job:
+accumulated_output = "> building project...\n> build complete"
+```
+
+### Synchronization & Thread Safety
+
+All job operations are protected by `jobs_mutex_`:
+
+```cpp
+// Example: get_job_state()
+std::lock_guard<std::mutex> lock(jobs_mutex_);  // Acquire lock
+auto it = jobs_.find(job_id);
+if (it != jobs_.end()) {
+    return it->second.state;  // Safe read
+}
+// Lock automatically released when guard goes out of scope
+```
+
+**Critical sections**:
+- Job creation: `start_job()` writes to `jobs_` map
+- Job monitoring: `check_job_completion()` reads output buffer and updates job
+- Job queries: All `get_*()` methods read from `jobs_` map
+
+### Auto-Cleanup Mechanism
+
+To prevent memory leaks, the job monitor thread automatically removes old jobs:
+
+```cpp
+// Runs every 500ms
+auto now = std::chrono::steady_clock::now();
+for (auto it = jobs_.begin(); it != jobs_.end(); ) {
+    if (it->second.state != JobState::RUNNING &&
+        duration_since(it->second.end_time) >= 1 hour) {
+        jobs_.erase(it);  // Remove finished job older than 1 hour
+    }
+}
+```
+
+**Manual cleanup**: Use `JOB_CLEANUP <session> <id>` to remove jobs immediately.
+
+---
+
+## Command Reference
+
+### EXEC_ASYNC
+
+**Purpose**: Start an asynchronous job that runs in the background.
+
+**Syntax**:
+```
+EXEC_ASYNC <session_name> <command>
+```
+
+**Parameters**:
+- `session_name`: Name of the PTY session (must exist)
+- `command`: Shell command to execute (can be complex with pipes, redirects, etc.)
+
+**Returns**:
+```
+OK: Job <id>
+```
+or
+```
+ERROR: <error_message>
+```
+
+**Behavior**:
+- Command is immediately sent to the PTY
+- Job ID is generated atomically (thread-safe counter)
+- Default timeout: 10 minutes (600,000 ms)
+- Client can disconnect immediately after receiving job ID
+
+**Example**:
+```bash
+$ echo "EXEC_ASYNC build npm run build" | nc -U /tmp/shelld.sock
+OK: Job 1
+```
+
+---
+
+### JOB_STATUS
+
+**Purpose**: Query the current state of a job.
+
+**Syntax**:
+```
+JOB_STATUS <session_name> <job_id>
+```
+
+**Parameters**:
+- `session_name`: Session containing the job
+- `job_id`: Job identifier returned by EXEC_ASYNC
+
+**Returns**:
+```
+<STATE> elapsed_ms=<milliseconds>
+```
+Where `<STATE>` is one of: `RUNNING`, `COMPLETED`, `TIMEOUT`, `CANCELLED`, `FAILED`
+
+or
+```
+ERROR: Job not found
+ERROR: Session not found
+```
+
+**Elapsed time**:
+- For RUNNING jobs: time since start
+- For finished jobs: total execution time
+
+**Example**:
+```bash
+$ echo "JOB_STATUS build 1" | nc -U /tmp/shelld.sock
+RUNNING elapsed_ms=5234
+
+# Later...
+$ echo "JOB_STATUS build 1" | nc -U /tmp/shelld.sock
+COMPLETED elapsed_ms=42156
+```
+
+---
+
+### JOB_OUTPUT
+
+**Purpose**: Retrieve the output of a job.
+
+**Syntax**:
+```
+JOB_OUTPUT <session_name> <job_id> [partial]
+```
+
+**Parameters**:
+- `session_name`: Session containing the job
+- `job_id`: Job identifier
+- `partial` (optional): If specified, returns accumulated output even if job is still RUNNING
+
+**Returns**:
+- The accumulated output (may be empty)
+- For RUNNING jobs without `partial` flag: `ERROR: Job not found or not ready`
+
+**Behavior**:
+- Without `partial`: Only returns output for finished jobs (COMPLETED, TIMEOUT, CANCELLED)
+- With `partial`: Returns current accumulated output for any job state
+- Output is cleaned (command echo removed, trailing newlines trimmed)
+
+**Example**:
+```bash
+# Get partial output while running
+$ echo "JOB_OUTPUT build 1 partial" | nc -U /tmp/shelld.sock
+> webpack building...
+> compiling src/main.ts
+
+# Get final output after completion
+$ echo "JOB_OUTPUT build 1" | nc -U /tmp/shelld.sock
+> webpack building...
+> compiling src/main.ts
+> build successful in 42s
+```
+
+---
+
+### JOB_LIST
+
+**Purpose**: List all tracked jobs in a session.
+
+**Syntax**:
+```
+JOB_LIST <session_name>
+```
+
+**Parameters**:
+- `session_name`: Session to query
+
+**Returns**:
+```
+Jobs:
+  - Job <id> (<STATE>): <command>
+  - Job <id> (<STATE>): <command>
+  ...
+```
+
+**Example**:
+```bash
+$ echo "JOB_LIST build" | nc -U /tmp/shelld.sock
+Jobs:
+  - Job 1 (COMPLETED): npm run build
+  - Job 2 (RUNNING): npm test
+  - Job 3 (TIMEOUT): stress-test.sh
+```
+
+---
+
+### JOB_CANCEL
+
+**Purpose**: Cancel a running job by sending SIGINT.
+
+**Syntax**:
+```
+JOB_CANCEL <session_name> <job_id>
+```
+
+**Parameters**:
+- `session_name`: Session containing the job
+- `job_id`: Job to cancel
+
+**Returns**:
+```
+OK: Job cancelled
+```
+or
+```
+ERROR: Job not found or already finished
+ERROR: Session not found
+```
+
+**Behavior**:
+- Sends SIGINT to the bash process group (equivalent to Ctrl+C)
+- Job state changes to CANCELLED
+- **Warning**: SIGINT affects the entire session, may interrupt other jobs
+
+**Example**:
+```bash
+$ echo "JOB_CANCEL build 2" | nc -U /tmp/shelld.sock
+OK: Job cancelled
+
+$ echo "JOB_STATUS build 2" | nc -U /tmp/shelld.sock
+CANCELLED elapsed_ms=8432
+```
+
+---
+
+### JOB_CLEANUP
+
+**Purpose**: Remove a finished job from the tracking map.
+
+**Syntax**:
+```
+JOB_CLEANUP <session_name> <job_id>
+```
+
+**Parameters**:
+- `session_name`: Session containing the job
+- `job_id`: Job to remove
+
+**Returns**:
+```
+OK: Job removed
+```
+or
+```
+ERROR: Job not found
+ERROR: Session not found
+```
+
+**Behavior**:
+- Immediately removes job from `jobs_` map
+- Frees memory used by accumulated output
+- Can be called on jobs in any state
+- Idempotent (returns error if already removed)
+
+**Example**:
+```bash
+$ echo "JOB_CLEANUP build 1" | nc -U /tmp/shelld.sock
+OK: Job removed
+
+$ echo "JOB_STATUS build 1" | nc -U /tmp/shelld.sock
+ERROR: Job not found
+```
+
+---
+
+## Practical Examples
+
+### Example 1: Basic Long-Running Task
+
+**Scenario**: Run a database migration that takes 5 minutes.
+
+```bash
+# Terminal 1: Start the job
+$ echo "EXEC_ASYNC db_session ./migrate-prod.sh" | nc -U /tmp/shelld.sock
+OK: Job 1
+
+# Terminal 2: Monitor progress (poll every 10 seconds)
+$ watch -n 10 'echo "JOB_STATUS db_session 1" | nc -U /tmp/shelld.sock'
+RUNNING elapsed_ms=10234
+RUNNING elapsed_ms=20456
+RUNNING elapsed_ms=30782
+...
+COMPLETED elapsed_ms=298456
+
+# Retrieve final output
+$ echo "JOB_OUTPUT db_session 1" | nc -U /tmp/shelld.sock
+Running migration 001_create_users...
+Running migration 002_add_indexes...
+...
+Migration completed successfully.
+```
+
+---
+
+### Example 2: Pseudo-Streaming Build Output
+
+**Scenario**: Stream build output from a webpack compilation.
+
+```bash
+#!/bin/bash
+# stream_build.sh - Pseudo-streaming client script
+
+SESSION="build_session"
+COMMAND="npm run build"
+POLL_INTERVAL=2  # Poll every 2 seconds
+
+# Start async job
+response=$(echo "EXEC_ASYNC $SESSION $COMMAND" | nc -U /tmp/shelld.sock)
+job_id=$(echo "$response" | grep -oP 'Job \K\d+')
+
+if [ -z "$job_id" ]; then
+    echo "Failed to start job: $response"
+    exit 1
+fi
+
+echo "Job $job_id started. Streaming output..."
+echo "=========================================="
+
+last_output=""
+while true; do
+    # Get partial output
+    current_output=$(echo "JOB_OUTPUT $SESSION $job_id partial" | nc -U /tmp/shelld.sock 2>/dev/null)
+
+    # Print only new lines
+    if [ "$current_output" != "$last_output" ]; then
+        # Calculate diff (simple approach: just print everything)
+        echo "$current_output"
+        last_output="$current_output"
+    fi
+
+    # Check if job finished
+    status=$(echo "JOB_STATUS $SESSION $job_id" | nc -U /tmp/shelld.sock)
+    if [[ ! $status =~ ^RUNNING ]]; then
+        echo "=========================================="
+        echo "Job finished: $status"
+        break
+    fi
+
+    sleep $POLL_INTERVAL
+done
+
+# Final output
+echo "Final output:"
+echo "JOB_OUTPUT $SESSION $job_id" | nc -U /tmp/shelld.sock
+
+# Cleanup
+echo "JOB_CLEANUP $SESSION $job_id" | nc -U /tmp/shelld.sock
+```
+
+**Usage**:
+```bash
+$ chmod +x stream_build.sh
+$ ./stream_build.sh
+Job 1 started. Streaming output...
+==========================================
+> webpack building...
+> compiling src/main.ts
+> compiling src/utils.ts
+...
+==========================================
+Job finished: COMPLETED elapsed_ms=42156
+```
+
+---
+
+### Example 3: Parallel Jobs with Status Dashboard
+
+**Scenario**: Run multiple test suites in parallel and monitor them.
+
+```bash
+#!/bin/bash
+# parallel_tests.sh
+
+SESSION="test_session"
+
+# Start multiple jobs
+job1=$(echo "EXEC_ASYNC $SESSION npm run test:unit" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+job2=$(echo "EXEC_ASYNC $SESSION npm run test:integration" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+job3=$(echo "EXEC_ASYNC $SESSION npm run test:e2e" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+
+echo "Started jobs: $job1 (unit), $job2 (integration), $job3 (e2e)"
+
+# Monitor all jobs
+while true; do
+    clear
+    echo "=== Test Dashboard ==="
+    echo ""
+
+    status1=$(echo "JOB_STATUS $SESSION $job1" | nc -U /tmp/shelld.sock)
+    status2=$(echo "JOB_STATUS $SESSION $job2" | nc -U /tmp/shelld.sock)
+    status3=$(echo "JOB_STATUS $SESSION $job3" | nc -U /tmp/shelld.sock)
+
+    echo "Unit tests:        $status1"
+    echo "Integration tests: $status2"
+    echo "E2E tests:         $status3"
+
+    # Check if all finished
+    if [[ ! $status1 =~ RUNNING ]] && [[ ! $status2 =~ RUNNING ]] && [[ ! $status3 =~ RUNNING ]]; then
+        echo ""
+        echo "All tests completed!"
+        break
+    fi
+
+    sleep 3
+done
+
+# Show summary
+echo ""
+echo "=== Results ==="
+echo "JOB_OUTPUT $SESSION $job1" | nc -U /tmp/shelld.sock | tail -5
+echo "---"
+echo "JOB_OUTPUT $SESSION $job2" | nc -U /tmp/shelld.sock | tail -5
+echo "---"
+echo "JOB_OUTPUT $SESSION $job3" | nc -U /tmp/shelld.sock | tail -5
+```
+
+---
+
+### Example 4: Job Cancellation
+
+**Scenario**: Start a long task, then cancel it after 10 seconds.
+
+```bash
+# Start a 60-second sleep
+$ echo "EXEC_ASYNC mysession sleep 60" | nc -U /tmp/shelld.sock
+OK: Job 1
+
+# Wait 10 seconds
+$ sleep 10
+
+# Cancel the job
+$ echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
+OK: Job cancelled
+
+# Verify state
+$ echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+CANCELLED elapsed_ms=10234
+```
+
+---
+
+### Example 5: Timeout Handling
+
+**Scenario**: Job exceeds the default 10-minute timeout.
+
+```bash
+# Start a very long task (2 hours)
+$ echo "EXEC_ASYNC mysession sleep 7200" | nc -U /tmp/shelld.sock
+OK: Job 1
+
+# Check status after 11 minutes
+$ echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+TIMEOUT elapsed_ms=600500
+
+# Output will be whatever was captured before timeout
+$ echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
+(empty or partial output)
+```
+
+**Note**: Currently, timeout is hardcoded to 10 minutes. To customize, modify the `start_job()` timeout parameter in the code.
+
+---
+
+### Example 6: Complex Pipeline with Error Handling
+
+**Scenario**: Run a multi-stage deployment with failure detection.
+
+```bash
+#!/bin/bash
+# deploy.sh - Safe deployment with rollback
+
+SESSION="deploy"
+TIMEOUT=600  # 10 minutes per stage
+
+deploy_stage() {
+    local stage_name=$1
+    local command=$2
+
+    echo "Starting stage: $stage_name"
+    job_id=$(echo "EXEC_ASYNC $SESSION $command" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+
+    # Wait for completion
+    while true; do
+        status=$(echo "JOB_STATUS $SESSION $job_id" | nc -U /tmp/shelld.sock)
+
+        if [[ $status =~ COMPLETED ]]; then
+            echo "✓ $stage_name completed"
+            echo "JOB_CLEANUP $SESSION $job_id" | nc -U /tmp/shelld.sock > /dev/null
+            return 0
+        elif [[ $status =~ TIMEOUT|CANCELLED|FAILED ]]; then
+            echo "✗ $stage_name failed: $status"
+            echo "JOB_OUTPUT $SESSION $job_id" | nc -U /tmp/shelld.sock
+            return 1
+        fi
+
+        sleep 2
+    done
+}
+
+# Run stages sequentially
+deploy_stage "Build" "npm run build" || exit 1
+deploy_stage "Test" "npm test" || exit 1
+deploy_stage "Deploy" "./deploy-prod.sh" || exit 1
+
+echo "Deployment completed successfully!"
+```
+
+---
+
+## Best Practices
+
+### 1. Poll Interval Selection
+
+Choose poll intervals based on job characteristics:
+
+| Job Type | Duration | Recommended Poll Interval | Rationale |
+|----------|----------|--------------------------|-----------|
+| Quick scripts | <1 min | 1-2 seconds | Fast feedback |
+| Builds | 1-10 min | 2-5 seconds | Balance between responsiveness and load |
+| Long migrations | >10 min | 10-30 seconds | Reduce server load |
+| Background jobs | >1 hour | 1-5 minutes | Minimal overhead |
+
+### 2. Memory Management
+
+Each job stores its entire output in RAM. For large outputs:
+
+```bash
+# Bad: Stores 1GB of output in memory
+EXEC_ASYNC mysession cat huge_file.bin
+
+# Good: Redirect to file, only status in memory
+EXEC_ASYNC mysession "process_data.sh > /tmp/output.log 2>&1"
+# Then retrieve file separately via synchronous EXEC
+```
+
+### 3. Job Cleanup
+
+Always cleanup finished jobs to prevent memory leaks:
+
+```bash
+# After retrieving output
+echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock > result.txt
+echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
+
+# Or rely on auto-cleanup (1 hour)
+```
+
+### 4. Error Detection
+
+Check both status and output for errors:
+
+```bash
+status=$(echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock)
+
+if [[ $status =~ COMPLETED ]]; then
+    output=$(echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock)
+
+    # Check for error patterns in output
+    if echo "$output" | grep -qi error; then
+        echo "Job completed but with errors!"
+    fi
+fi
+```
+
+### 5. Session Isolation
+
+Use separate sessions for independent workloads:
+
+```bash
+# Good: Isolated sessions
+echo "CREATE build_session" | nc -U /tmp/shelld.sock
+echo "CREATE test_session" | nc -U /tmp/shelld.sock
+echo "EXEC_ASYNC build_session npm run build" | nc -U /tmp/shelld.sock
+echo "EXEC_ASYNC test_session npm test" | nc -U /tmp/shelld.sock
+
+# Bad: Shared session (SIGINT cancels both!)
+echo "EXEC_ASYNC shared npm run build" | nc -U /tmp/shelld.sock
+echo "EXEC_ASYNC shared npm test" | nc -U /tmp/shelld.sock
+```
+
+### 6. Idempotency
+
+Design commands to be safely re-runnable:
+
+```bash
+# Non-idempotent (fails if already exists)
+EXEC_ASYNC mysession mkdir /tmp/mydir
+
+# Idempotent (safe to run multiple times)
+EXEC_ASYNC mysession mkdir -p /tmp/mydir
+```
+
+---
+
+## Troubleshooting
+
+### Problem: Job stuck in RUNNING forever
+
+**Symptoms**:
+```bash
+$ echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+RUNNING elapsed_ms=999999999
+```
+
+**Causes**:
+1. Command is waiting for input (interactive prompt)
+2. End marker not detected (command redirected stdout)
+3. Job monitor thread crashed
+
+**Solutions**:
+```bash
+# 1. Use non-interactive flags
+EXEC_ASYNC mysession "apt-get install -y package"  # -y = non-interactive
+
+# 2. Avoid stdout redirects that hide markers
+# Bad:
+EXEC_ASYNC mysession "command > /dev/null"
+# Good:
+EXEC_ASYNC mysession "command 2>&1"
+
+# 3. Cancel and cleanup
+echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
+echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
+```
+
+---
+
+### Problem: Empty or partial output
+
+**Symptoms**:
+```bash
+$ echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
+(empty)
+```
+
+**Causes**:
+1. Ring buffer overflow (job output > 1000 entries)
+2. Output not flushed (buffered in command)
+3. ANSI codes stripped output
+
+**Solutions**:
+```bash
+# 1. Check status first
+echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+
+# 2. Force flush in command
+EXEC_ASYNC mysession "python -u script.py"  # -u = unbuffered
+
+# 3. Use tee for large outputs
+EXEC_ASYNC mysession "build.sh 2>&1 | tee /tmp/build.log"
+```
+
+---
+
+### Problem: Job timeout but should continue
+
+**Symptoms**:
+```bash
+$ echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+TIMEOUT elapsed_ms=600000
+```
+
+**Solution**:
+
+Currently, timeout is hardcoded to 10 minutes. For longer jobs, use a workaround:
+
+```bash
+# Run job detached with nohup
+EXEC_ASYNC mysession "nohup long_task.sh > /tmp/long_task.log 2>&1 &"
+
+# Monitor via log file
+EXEC mysession "tail -n 20 /tmp/long_task.log"
+
+# Check if still running
+EXEC mysession "pgrep -f long_task.sh"
+```
+
+**Future enhancement**: Add timeout parameter to EXEC_ASYNC.
+
+---
+
+### Problem: SIGINT cancels wrong job
+
+**Symptoms**: Cancelled job 1, but job 2 also stopped.
+
+**Cause**: `JOB_CANCEL` sends SIGINT to the entire session (bash process group).
+
+**Solution**:
+
+Use separate sessions for independent jobs:
+
+```bash
+echo "CREATE session1" | nc -U /tmp/shelld.sock
+echo "CREATE session2" | nc -U /tmp/shelld.sock
+echo "EXEC_ASYNC session1 job1.sh" | nc -U /tmp/shelld.sock
+echo "EXEC_ASYNC session2 job2.sh" | nc -U /tmp/shelld.sock
+
+# Now cancelling session1 won't affect session2
+echo "JOB_CANCEL session1 1" | nc -U /tmp/shelld.sock
+```
+
+---
+
+### Problem: Job list grows indefinitely
+
+**Symptoms**: `JOB_LIST` shows hundreds of old jobs.
+
+**Cause**: Forgot to cleanup finished jobs.
+
+**Solution**:
+
+```bash
+# Manual cleanup script
+for session in $(echo "LIST" | nc -U /tmp/shelld.sock | grep -oP '- \K\w+'); do
+    job_ids=$(echo "JOB_LIST $session" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+    for job_id in $job_ids; do
+        status=$(echo "JOB_STATUS $session $job_id" | nc -U /tmp/shelld.sock)
+        if [[ ! $status =~ RUNNING ]]; then
+            echo "JOB_CLEANUP $session $job_id" | nc -U /tmp/shelld.sock
+        fi
+    done
+done
+```
+
+Auto-cleanup runs every hour by default.
+
+---
+
+## Advanced Topics
+
+### Custom Timeout
+
+Modify PTYSession.cpp to expose timeout parameter:
+
+```cpp
+// In Daemon.cpp, parse optional timeout from command
+uint64_t timeout_ms = 600000;  // default 10 minutes
+iss >> timeout_ms;  // read from command if provided
+uint64_t job_id = session->start_job(cmd, std::chrono::milliseconds(timeout_ms));
+
+// Usage:
+EXEC_ASYNC mysession 3600000 "very_long_task.sh"  // 1 hour timeout
+```
+
+### Job Persistence
+
+To survive daemon restarts, serialize jobs to disk:
+
+```cpp
+// In PTYSession destructor
+void PTYSession::~PTYSession() {
+    save_jobs_to_disk("/var/lib/shelld/" + name_ + "_jobs.json");
+    // ... existing cleanup code
+}
+
+// In PTYSession constructor
+PTYSession::PTYSession(const std::string& name) {
+    // ... existing init code
+    load_jobs_from_disk("/var/lib/shelld/" + name_ + "_jobs.json");
+}
+```
+
+### Webhook Notifications
+
+Notify external systems when jobs complete:
+
+```cpp
+void PTYSession::check_job_completion(Job& job) {
+    // ... existing completion logic
+    if (job.state == JobState::COMPLETED) {
+        notify_webhook(job.id, job.state, job.accumulated_output);
+    }
+}
+```
+
+---
+
+## Comparison with Alternatives
+
+| Feature | Shelld Async | GNU Screen | tmux | systemd | Kubernetes Jobs |
+|---------|--------------|------------|------|---------|-----------------|
+| API-driven | ✓ | ✗ | ✗ | ✗ | ✓ |
+| Output capture | ✓ | Manual | Manual | journalctl | kubectl logs |
+| Status polling | ✓ | screenctl | tmux list | systemctl status | kubectl get |
+| Cancellation | SIGINT | kill | kill | systemctl stop | kubectl delete |
+| Timeout | ✓ | ✗ | ✗ | ✓ | ✓ |
+| Persistence | RAM only | Disk | Disk | Disk | Cluster state |
+| Complexity | Low | Medium | Medium | High | Very High |
+
+**Use Shelld async when**:
+- Building CLI tools that need programmatic job control
+- Automation scripts requiring status polling
+- Lightweight job orchestration without Kubernetes overhead
+
+**Use alternatives when**:
+- Need interactive terminal multiplexing (screen/tmux)
+- Require complex dependency graphs (Kubernetes)
+- Need system-level service management (systemd)
+
+---
+
+## Appendix: Complete API Quick Reference
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                    ASYNC COMMANDS CHEAT SHEET                     │
+└──────────────────────────────────────────────────────────────────┘
+
+CREATE <name>                   Create session first
+EXEC_ASYNC <sess> <cmd>         → OK: Job <id>
+JOB_STATUS <sess> <id>          → <STATE> elapsed_ms=<n>
+JOB_OUTPUT <sess> <id> [partial]→ <output>
+JOB_LIST <sess>                 → Jobs: ...
+JOB_CANCEL <sess> <id>          → OK: Job cancelled
+JOB_CLEANUP <sess> <id>         → OK: Job removed
+
+States: RUNNING | COMPLETED | TIMEOUT | CANCELLED | FAILED
+
+Timeouts:
+  - Default: 10 minutes (600,000 ms)
+  - Auto-cleanup: 1 hour after completion
+
+Pseudo-streaming pattern:
+  1. EXEC_ASYNC → get job ID
+  2. Loop: JOB_OUTPUT <id> partial
+  3. Check: JOB_STATUS <id>
+  4. When done: JOB_OUTPUT <id> (final)
+  5. Cleanup: JOB_CLEANUP <id>
+```
+
+---
+
+## Conclusion
+
+Shelld's async command system provides a simple yet powerful API for running long-duration shell commands without blocking. While it uses pseudo-streaming instead of true real-time streaming, the polling-based approach is sufficient for most CI/CD, build automation, and administrative tasks.
+
+Key takeaways:
+- **Non-blocking**: Client disconnects immediately after job submission
+- **Queryable**: Poll status and output at any interval
+- **Thread-safe**: Multiple jobs per session, multiple concurrent sessions
+- **Auto-cleanup**: Prevents memory leaks with 1-hour auto-removal
+- **Simple protocol**: Unix socket + plain text commands
+
+For questions or contributions, see the main project documentation.

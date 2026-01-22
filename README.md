@@ -6,10 +6,11 @@ A persistent shell daemon written in C++. Shelld maintains shell sessions that p
 
 - **Persistent sessions**: Maintains context (environment variables, current directory) between commands
 - **Multiple sessions**: Several independent shells running in parallel
-- **PTY support**: Compatible with interactive programs (vim, less, htop, etc.) *(planned)*
-- **Real-time streaming**: Output sent as it happens, not only at the end *(planned)*
-- **Signal handling**: Send SIGINT, SIGTERM to running processes *(planned)*
-- **Configurable timeout**: Execution time limit per command *(planned)*
+- **PTY support**: Compatible with interactive programs (vim, less, htop, etc.)
+- **Async job execution**: Run long-duration commands without blocking (NEW ✨)
+- **Pseudo-streaming**: Poll job output for real-time progress updates (NEW ✨)
+- **Signal handling**: Send SIGINT to running processes
+- **Configurable timeout**: Execution time limit per command (10 min default)
 
 ## Architecture
 
@@ -57,6 +58,8 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
 
 ### Commands
 
+#### Synchronous Execution
+
 ```bash
 # Show available commands
 echo "HELP" | nc -U /tmp/shelld.sock
@@ -67,7 +70,7 @@ echo "CREATE mysession" | nc -U /tmp/shelld.sock
 # List sessions
 echo "LIST" | nc -U /tmp/shelld.sock
 
-# Execute a command
+# Execute a command (blocks until done, 30s timeout)
 echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
 
 # Destroy a session
@@ -77,18 +80,76 @@ echo "DESTROY mysession" | nc -U /tmp/shelld.sock
 echo "EXIT" | nc -U /tmp/shelld.sock
 ```
 
+#### Asynchronous Execution (NEW ✨)
+
+For long-running commands, use the async API:
+
+```bash
+# Start an async job (returns immediately with job ID)
+echo "EXEC_ASYNC mysession 'npm run build'" | nc -U /tmp/shelld.sock
+# Output: OK: Job 1
+
+# Check job status
+echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+# Output: RUNNING elapsed_ms=5234
+
+# Get partial output (while running)
+echo "JOB_OUTPUT mysession 1 partial" | nc -U /tmp/shelld.sock
+
+# Get final output (after completion)
+echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
+
+# List all jobs
+echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
+
+# Cancel a running job
+echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
+
+# Cleanup finished job
+echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
+```
+
+**Pseudo-streaming pattern**:
+```bash
+# Use the helper script for automatic polling
+./examples/stream_job.sh mysession "npm run build" 2
+```
+
+See [examples/](examples/) for ready-to-use scripts!
+
 ### Protocol
 
 Simple text-based protocol over Unix socket:
 
+#### Session Management
 | Command | Description |
 |---------|-------------|
 | `CREATE <name>` | Create a new session |
 | `LIST` | List all active sessions |
-| `EXEC <name> <cmd>` | Execute command in session |
 | `DESTROY <name>` | Destroy a session |
 | `HELP` | Show available commands |
 | `EXIT` | Stop the daemon |
+
+#### Synchronous Execution
+| Command | Description |
+|---------|-------------|
+| `EXEC <name> <cmd>` | Execute command (blocks, 30s timeout) |
+| `INTERRUPT <name>` | Send SIGINT (Ctrl+C) to session |
+| `SETENV <name> <key> <value>` | Set environment variable |
+
+#### Asynchronous Execution (NEW ✨)
+| Command | Description |
+|---------|-------------|
+| `EXEC_ASYNC <name> <cmd>` | Start async job, returns job ID |
+| `JOB_STATUS <name> <id>` | Get job status (RUNNING/COMPLETED/etc) |
+| `JOB_OUTPUT <name> <id> [partial]` | Get job output |
+| `JOB_LIST <name>` | List all jobs in session |
+| `JOB_CANCEL <name> <id>` | Cancel running job |
+| `JOB_CLEANUP <name> <id>` | Remove finished job |
+
+**Job States**: RUNNING, COMPLETED, TIMEOUT, CANCELLED, FAILED
+
+📚 **Full documentation**: See [docs/ASYNC_COMMANDS.md](docs/ASYNC_COMMANDS.md) for complete guide with diagrams and examples.
 
 ## Configuration
 
