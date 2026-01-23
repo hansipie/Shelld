@@ -24,7 +24,7 @@ echo ""
 
 # Test 1: Start async job and get job ID
 echo -e "${BLUE}[Test 1/10]${NC} Starting async job..."
-output=$(send_command "EXEC_ASYNC $SESSION_NAME 'sleep 3 && echo Done'")
+output=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 3 && echo Done")
 assert_contains "$output" "Job" "EXEC_ASYNC should return job ID"
 
 # Extract job ID from output (format: "OK: Job 1")
@@ -67,7 +67,7 @@ echo ""
 
 # Test 7: Start a long job and cancel it
 echo -e "${BLUE}[Test 7/10]${NC} Starting long job for cancellation..."
-output=$(send_command "EXEC_ASYNC $SESSION_NAME 'sleep 30 && echo Never'")
+output=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 30 && echo Never")
 JOB_ID_CANCEL=$(echo "$output" | grep -oP 'Job \K[0-9]+')
 echo "  Job ID: $JOB_ID_CANCEL"
 sleep 1
@@ -114,9 +114,9 @@ echo ""
 
 # Test 10: Test multiple concurrent jobs
 echo -e "${BLUE}[Test 10/10]${NC} Testing multiple concurrent jobs..."
-output1=$(send_command "EXEC_ASYNC $SESSION_NAME 'sleep 2 && echo Job1'")
+output1=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 2 && echo Job1")
 JOB_ID_1=$(echo "$output1" | grep -oP 'Job \K[0-9]+')
-output2=$(send_command "EXEC_ASYNC $SESSION_NAME 'sleep 2 && echo Job2'")
+output2=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 2 && echo Job2")
 JOB_ID_2=$(echo "$output2" | grep -oP 'Job \K[0-9]+')
 echo "  Started jobs: $JOB_ID_1 and $JOB_ID_2"
 

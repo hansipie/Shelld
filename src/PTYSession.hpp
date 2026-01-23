@@ -27,6 +27,9 @@ std::string escape_shell_double_quotes(const std::string& input);
 /// Strips ANSI escape codes from a string
 std::string strip_ansi_codes(const std::string& input);
 
+/// Returns current timestamp in format "YYYY-MM-DD HH:MM:SS.mmm"
+std::string get_timestamp();
+
 /// Job state enumeration for async command execution
 enum class JobState {
     RUNNING,
