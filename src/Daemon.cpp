@@ -173,8 +173,9 @@ namespace shelld
             auto session = get_session(session_name);
             if (session)
             {
-                auto result = session->execute(cmd);
-                response = result.value_or("ERROR: Execution failed\n");
+                std::string error;
+                auto result = session->execute(cmd, &error);
+                response = result ? *result : "ERROR: Execution failed: " + error + "\n";
             }
             else
             {

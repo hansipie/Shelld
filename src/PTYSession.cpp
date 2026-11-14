@@ -435,11 +435,20 @@ namespace shelld
         }
     }
 
-    std::optional<std::string> PTYSession::execute(const std::string &command)
+    std::optional<std::string> PTYSession::execute(const std::string &command, std::string *error)
     {
+        auto fail = [error](const char *reason) -> std::optional<std::string>
+        {
+            if (error)
+            {
+                *error = reason;
+            }
+            return std::nullopt;
+        };
+
         if (!is_alive())
         {
-            return std::nullopt;
+            return fail("session shell is not running");
         }
 
         uint64_t id = ++marker_counter_;
@@ -457,7 +466,7 @@ namespace shelld
         {
             std::lock_guard<std::mutex> lock(output_mutex_);
             captures_.erase(id);
-            return std::nullopt;
+            return fail("could not write the command to the session");
         }
 
         // Wait for the end marker (30s hard timeout)
@@ -478,7 +487,8 @@ namespace shelld
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
                 std::fprintf(stderr, "'%s' command timeout\n", name_.c_str());
                 captures_.erase(id);
-                return std::nullopt;
+                return fail("command timed out after 30s (EXEC blocks for at most 30s); "
+                            "use EXEC_ASYNC for long-running or interactive commands");
             }
 
             if (!running_ || !is_alive())
@@ -486,7 +496,7 @@ namespace shelld
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
                 std::fprintf(stderr, "'%s' bash died during execution\n", name_.c_str());
                 captures_.erase(id);
-                return std::nullopt;
+                return fail("session shell died during execution");
             }
 
             output_cv_.wait_for(lock, std::chrono::milliseconds(100));
