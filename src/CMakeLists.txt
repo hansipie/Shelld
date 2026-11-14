@@ -48,3 +48,28 @@ target_link_libraries(shelld PRIVATE ${GHOSTTY_VT_ARCHIVE})
 
 # Installation
 install(TARGETS shelld RUNTIME DESTINATION bin)
+
+# Code formatting with clang-format (style in ../.clang-format), run through
+# uvx so every contributor uses the same pinned version:
+#   cmake --build build --target format        # rewrite files in place
+#   cmake --build build --target format-check  # fail if a file is not formatted
+set(SHELLD_CLANG_FORMAT_VERSION 23.1.5)
+file(GLOB SHELLD_FORMAT_SOURCES CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/*.hpp)
+find_program(UVX_EXECUTABLE uvx)
+if(UVX_EXECUTABLE)
+    set(SHELLD_CLANG_FORMAT ${UVX_EXECUTABLE} clang-format==${SHELLD_CLANG_FORMAT_VERSION})
+    add_custom_target(format
+        COMMAND ${SHELLD_CLANG_FORMAT} -i --style=file ${SHELLD_FORMAT_SOURCES}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Formatting C++ sources with clang-format ${SHELLD_CLANG_FORMAT_VERSION}"
+        VERBATIM)
+    add_custom_target(format-check
+        COMMAND ${SHELLD_CLANG_FORMAT} --dry-run --Werror --style=file ${SHELLD_FORMAT_SOURCES}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Checking C++ formatting with clang-format ${SHELLD_CLANG_FORMAT_VERSION}"
+        VERBATIM)
+else()
+    message(STATUS "uvx not found: format and format-check targets disabled")
+endif()

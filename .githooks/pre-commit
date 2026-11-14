@@ -1,0 +1,40 @@
+#!/bin/bash
+# Pre-commit hook: refuse the commit if a staged C++ file is not formatted.
+#
+# Install once per clone:   git config core.hooksPath .githooks
+# Fix formatting:           cmake --build src/build --target format
+#
+# The staged content (not the working tree) is checked, with the pinned
+# clang-format version run through uvx and the style from .clang-format.
+
+set -euo pipefail
+
+CLANG_FORMAT_VERSION=23.1.5
+
+files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.cpp' '*.hpp' '*.h' '*.cc')
+if [ -z "$files" ]; then
+    exit 0
+fi
+
+if ! command -v uvx > /dev/null 2>&1; then
+    echo "pre-commit: uvx not found, cannot check C++ formatting." >&2
+    echo "Install uv (https://docs.astral.sh/uv/) or commit with --no-verify." >&2
+    exit 1
+fi
+
+unformatted=()
+while IFS= read -r file; do
+    staged=$(git show ":$file")
+    formatted=$(printf '%s\n' "$staged" |
+        uvx -q "clang-format==$CLANG_FORMAT_VERSION" --style=file --assume-filename="$file")
+    if [ "$staged" != "$formatted" ]; then
+        unformatted+=("$file")
+    fi
+done <<< "$files"
+
+if [ ${#unformatted[@]} -gt 0 ]; then
+    echo "pre-commit: these staged files are not formatted with clang-format:" >&2
+    printf '  %s\n' "${unformatted[@]}" >&2
+    echo "Run: cmake --build src/build --target format, then git add the files." >&2
+    exit 1
+fi

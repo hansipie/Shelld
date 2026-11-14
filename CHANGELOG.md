@@ -12,7 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- clang-format 23.1.5 as the C++ formatter (`.clang-format`: Allman braces,
+  4 spaces, 100 columns), run through `uvx`. CMake targets `format` and
+  `format-check`, and a `.githooks/pre-commit` hook that rejects unformatted
+  staged C++ files (`git config core.hooksPath .githooks`).
+
 ### Changed
+
+- All C++ sources reformatted with clang-format (style only, no behavior
+  change; the commit is listed in `.git-blame-ignore-revs`).
 
 - `examples/parallel_jobs.sh` creates one session per command
   (`<prefix>_job1`, `<prefix>_job2`, ...) so the jobs really run in parallel

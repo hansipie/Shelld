@@ -34,6 +34,24 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DGHOSTTY_STATIC -I$HOME/.local/
 ./build/shelld [/tmp/custom.sock]
 ```
 
+## Formatting
+
+C++ sources are formatted with **clang-format 23.1.5** (Allman braces, 4 spaces,
+100 columns; config in `.clang-format`). It runs through `uvx`, so no system
+install is needed and everyone uses the same version.
+
+```bash
+cd src
+cmake --build build --target format        # rewrite src/*.cpp|hpp in place
+cmake --build build --target format-check  # fail if a file is not formatted
+
+# Enable the pre-commit hook once per clone (rejects unformatted staged C++ files)
+git config core.hooksPath .githooks
+```
+
+Formatting-only commits are listed in `.git-blame-ignore-revs`. Make `git blame`
+skip them with `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
+
 ## Testing
 
 **The daemon must be running before executing tests.**
