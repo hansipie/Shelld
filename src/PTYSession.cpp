@@ -86,41 +86,6 @@ namespace shelld
         return result;
     }
 
-    std::string escape_shell_double_quotes(const std::string &input)
-    {
-        std::string result;
-        result.reserve(input.size() * 2);
-
-        for (char c : input)
-        {
-            switch (c)
-            {
-            case '"':
-                result += "\\\"";
-                break;
-            case '$':
-                result += "\\$";
-                break;
-            case '`':
-                result += "\\`";
-                break;
-            case '\\':
-                result += "\\\\";
-                break;
-            case '!':
-                result += "\\!";
-                break;
-            case '\n':
-                result += "\\n";
-                break;
-            default:
-                result += c;
-                break;
-            }
-        }
-        return result;
-    }
-
     std::string get_timestamp()
     {
         auto now = std::chrono::system_clock::now();
@@ -717,39 +682,6 @@ namespace shelld
         }
     }
 
-    const std::string &PTYSession::working_directory() const
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        return working_directory_;
-    }
-
-    bool PTYSession::set_working_directory(const std::string &path)
-    {
-        // Validate: no null bytes
-        if (path.find('\0') != std::string::npos)
-        {
-            return false;
-        }
-
-        // Escape path for shell
-        std::string safe_path = escape_shell_single_quotes(path);
-        std::string cd_cmd = "cd '" + safe_path + "'\n";
-
-        ssize_t written = write(master_fd_, cd_cmd.c_str(), cd_cmd.size());
-        if (written < 0)
-        {
-            return false;
-        }
-
-        // Update cached working directory
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            working_directory_ = path;
-        }
-
-        return true;
-    }
-
     void PTYSession::set_env(const std::string &key, const std::string &value)
     {
         // Validate key: only alphanumeric and underscore, must start with letter or underscore
@@ -772,18 +704,6 @@ namespace shelld
         write(master_fd_, export_cmd.c_str(), export_cmd.size());
     }
 
-    std::optional<std::string> PTYSession::get_env(const std::string &key) const
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-
-        auto it = env_vars_.find(key);
-        if (it != env_vars_.end())
-        {
-            return it->second;
-        }
-        return std::nullopt;
-    }
-
     bool PTYSession::send_signal(int signum)
     {
         if (bash_pid_ <= 0)
@@ -793,30 +713,6 @@ namespace shelld
 
         // Send to process group (negative PID) to signal all child processes
         return kill(-bash_pid_, signum) == 0;
-    }
-
-    bool PTYSession::set_window_size(unsigned short rows, unsigned short cols)
-    {
-        if (master_fd_ < 0)
-        {
-            return false;
-        }
-
-        struct winsize ws;
-        ws.ws_row = rows;
-        ws.ws_col = cols;
-        ws.ws_xpixel = 0;
-        ws.ws_ypixel = 0;
-
-        if (rows == 0 || cols == 0 || ioctl(master_fd_, TIOCSWINSZ, &ws) != 0)
-        {
-            return false;
-        }
-
-        // Keep the emulator geometry in sync (new captures use it too)
-        std::lock_guard<std::mutex> lock(output_mutex_);
-        screen_->resize(cols, rows);
-        return true;
     }
 
     ScreenSnapshot PTYSession::screen_snapshot()
@@ -891,17 +787,6 @@ namespace shelld
         }
 
         return job_id;
-    }
-
-    std::optional<JobState> PTYSession::get_job_state(uint64_t job_id)
-    {
-        std::lock_guard<std::mutex> lock(jobs_mutex_);
-        auto it = jobs_.find(job_id);
-        if (it != jobs_.end())
-        {
-            return it->second.state;
-        }
-        return std::nullopt;
     }
 
     std::optional<JobInfo> PTYSession::get_job_info(uint64_t job_id)
