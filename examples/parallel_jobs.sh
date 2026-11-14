@@ -35,10 +35,9 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-# Helper function
-send_cmd() {
-    echo "$1" | nc -U "$SOCKET" 2>/dev/null
-}
+# Defines send_cmd (picks nc, shc, socat or Python/uv)
+# shellcheck source=shelld_client.sh
+source "$(dirname "${BASH_SOURCE[0]}")/shelld_client.sh"
 
 # Check socket
 if [ ! -S "$SOCKET" ]; then
