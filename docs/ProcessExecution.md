@@ -105,7 +105,7 @@ Un PTY émule un terminal virtuel, permettant aux programmes de s'exécuter comm
 
 - **Complexité maximale** : Implémentation la plus complexe des trois approches
 - **Gestion termios** : Nécessite configuration des attributs du terminal (`tcgetattr`, `tcsetattr`)
-- **Parsing de séquences d'échappement** : Si besoin de filtrer/interpréter les codes ANSI
+- **Parsing de séquences d'échappement** : Si besoin de filtrer/interpréter les codes ANSI (resolved in Shelld with libghostty-vt, see [Update](#update-terminal-emulation-with-libghostty-vt))
 - **Gestion des signaux complexe** : SIGWINCH, SIGHUP, SIGCHLD doivent être gérés
 - **Bufferisation imprévisible** : Le buffering du PTY peut causer des problèmes de timing
 - **Portabilité** : Différences entre systèmes (BSD vs Linux) pour la création de PTY
@@ -263,6 +263,33 @@ La complexité accrue est justifiée par les fonctionnalités essentielles qu'el
 
 ---
 
+## Update: Terminal Emulation with libghostty-vt
+
+The PTY migration recommended above is done (`PTYSession`). It left one
+weakness from the list: a PTY produces terminal output (escape sequences,
+`\r` progress bars, full-screen redraws), and Shelld first handled it by
+stripping ANSI codes with a regex. That garbled any output that rewrites the
+screen and gave no view of programs like `top` or `vim`.
+
+Shelld now feeds the PTY output to [libghostty-vt](https://lib.ghostty.org/vt/),
+the terminal emulation library of Ghostty:
+
+| Problem with raw PTY output | How libghostty-vt solves it |
+|-----------------------------|-----------------------------|
+| Escape sequences and `\r` overwrites | Output is rendered by an emulator, then formatted as plain text |
+| Full-screen programs unreadable | `SCREEN` shows the current screen |
+| Command boundaries detected from echoed text | Private OSC markers reported by a callback |
+| Working directory parsed from text | OSC 7, tracked by the emulator |
+| No exit code | OSC 133;D semantic prompt |
+| Terminal queries unanswered | Replies written back to the PTY |
+
+This completes the PTY approach: the PTY gives programs a real terminal, and
+the emulator gives Shelld a real view of that terminal.
+
+Details: [TerminalEmulation.md](TerminalEmulation.md).
+
+---
+
 ## Ressources
 
 - `man 3 popen`
@@ -270,3 +297,4 @@ La complexité accrue est justifiée par les fonctionnalités essentielles qu'el
 - `man 7 pty` / `man 3 openpty`
 - Advanced Programming in the UNIX Environment (Stevens) - Chapitre 19 (PTY)
 - https://github.com/shell-pool/shpool (implémentation de référence)
+- https://lib.ghostty.org/vt/ (libghostty-vt, terminal emulation)

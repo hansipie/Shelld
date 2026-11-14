@@ -49,6 +49,39 @@ This is the main documentation for the async job system. It includes:
 
 ---
 
+### [TerminalEmulation.md](TerminalEmulation.md)
+**How Shelld interprets PTY output with libghostty-vt**
+
+Design document for the terminal emulation layer. It includes:
+
+- **Why**: limits of regex ANSI stripping and echoed text markers
+- **libghostty-vt**: what the library is, the APIs and callbacks Shelld uses
+- **Architecture**: session terminal vs per-command capture terminals
+- **Command wrapping protocol**: OSC 6973 markers, OSC 133 exit codes, OSC 7 cwd
+- **SCREEN command**: see what full-screen programs display
+- **Building**: compiling libghostty-vt with Zig and linking it statically
+- **Limitations and next steps**: SEND_KEYS, RESIZE, VT/HTML screen export
+
+**When to read**: If you want to understand how output, exit codes and the
+working directory are captured, or plan to extend the terminal features.
+
+---
+
+### [ProcessExecution.md](ProcessExecution.md)
+**Process execution approaches (popen, fork/exec, PTY)**
+
+Analysis that led to the PTY design, with an update on terminal emulation.
+
+---
+
+### [Brainstorm.md](Brainstorm.md)
+**Initial brainstorm and survey of similar projects**
+
+Use cases, architecture options, and analyses of shellmgr, shpool and the
+libghostty-vt option.
+
+---
+
 ## 🗂️ Related Documentation
 
 ### [../CLAUDE.md](../CLAUDE.md)
@@ -102,7 +135,10 @@ shelld/
 ├── CLAUDE.md                    ← For contributors
 ├── docs/
 │   ├── README.md               ← You are here
-│   └── ASYNC_COMMANDS.md       ← Deep dive on async jobs
+│   ├── ASYNC_COMMANDS.md       ← Deep dive on async jobs
+│   ├── TerminalEmulation.md    ← libghostty-vt terminal emulation
+│   ├── ProcessExecution.md     ← popen vs fork/exec vs PTY
+│   └── Brainstorm.md           ← Initial design notes
 └── examples/
     ├── README.md               ← Example usage
     ├── stream_job.sh           ← Pseudo-streaming script
@@ -123,6 +159,9 @@ shelld/
 | Monitor parallel jobs | [examples/parallel_jobs.sh](../examples/parallel_jobs.sh) |
 | Stream build output | [examples/stream_job.sh](../examples/stream_job.sh) |
 | Understand PTY internals | [CLAUDE.md § PTYSession Class](../CLAUDE.md#ptysession-class) |
+| Understand output rendering | [TerminalEmulation.md](TerminalEmulation.md) |
+| See what a TUI displays | [TerminalEmulation.md § The SCREEN Command](TerminalEmulation.md#the-screen-command) |
+| Build libghostty-vt | [TerminalEmulation.md § Building](TerminalEmulation.md#building) |
 | Fix timeout issues | [ASYNC_COMMANDS.md § Troubleshooting](ASYNC_COMMANDS.md#troubleshooting) |
 
 ---
@@ -136,15 +175,16 @@ shelld/
 EXEC_ASYNC <session> <cmd>         → OK: Job <id>
 
 # Monitor job
-JOB_STATUS <session> <id>          → <STATE> elapsed_ms=<ms>
+JOB_STATUS <session> <id>          → <STATE> elapsed_ms=<ms> [exit_code=<n>]
 JOB_OUTPUT <session> <id> partial  → <partial output>
+SCREEN <session>                   → # screen=... header + visible rows
 
 # When done
 JOB_OUTPUT <session> <id>          → <full output>
 JOB_CLEANUP <session> <id>         → OK: Job removed
 ```
 
-**States**: RUNNING | COMPLETED | TIMEOUT | CANCELLED | FAILED
+**States**: RUNNING | COMPLETED | FAILED (exit code ≠ 0) | TIMEOUT | CANCELLED
 
 **Default timeout**: 10 minutes (600,000 ms)
 
@@ -169,5 +209,5 @@ Found an error or want to improve the docs? Contributions are welcome!
 
 ---
 
-**Last updated**: 2026-01-22
-**Shelld version**: 1.0 (with async support)
+**Last updated**: 2026-11-14
+**Shelld version**: 2.0 (libghostty-vt terminal emulation, async jobs)

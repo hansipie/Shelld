@@ -128,6 +128,7 @@ Simple text-based protocol over Unix socket:
 | `LIST` | List all active sessions |
 | `DESTROY <name>` | Destroy a session |
 | `HELP` | Show available commands |
+| `VERSION` | Show shelld and libghostty-vt versions |
 | `EXIT` | Stop the daemon |
 
 #### Synchronous Execution

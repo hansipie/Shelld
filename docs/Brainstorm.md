@@ -84,6 +84,10 @@
 3. **Long-running commands**: Heartbeat, progress, cancellation
 4. **Shell state**: Synchronize cd, export between commands
 5. **Cleanup**: Handle orphan sessions, zombie processes
+6. **Terminal output**: A PTY emits escape sequences, carriage returns and
+   full-screen redraws, so the raw byte stream is not what a user would see.
+   Solved with a terminal emulator library (see
+   [libghostty-vt](#terminal-emulation-libghostty-vt) below)
 
 ## Potential Project Names
 
@@ -350,3 +354,41 @@ enum ChunkKind {
 - **No multi-clients** → One connection per session
 - **No command execution** → Interactive attach only
 - **No separate stdout/stderr capture** → Direct terminal streaming
+
+## Terminal Emulation: libghostty-vt
+
+shpool relies on `shpool_vt100` to keep a terminal buffer it can replay on
+reattach, and zmx does the same with libghostty. Shelld adopted the same idea
+with [libghostty-vt](https://lib.ghostty.org/vt/), the C library extracted from
+the Ghostty terminal (Zig, MIT, stable C ABI since 1.0).
+
+### What the library brings
+
+| Feature | Use in Shelld |
+|---------|---------------|
+| VT parsing + screen grid + scrollback | Command output rendered as a terminal shows it |
+| Plain / VT / HTML formatter | Plain text for EXEC/JOB_OUTPUT; VT/HTML possible for replay |
+| Query replies (`WRITE_PTY` callback) | Programs asking for cursor position or DA get an answer |
+| OSC 7 (`PWD_CHANGED`) | Working directory tracking |
+| OSC 133 semantic prompts | Exit code of each command |
+| Unknown OSC callback | Private OSC 6973 command markers |
+| `vt_write_until` boundaries | Split the stream exactly at markers |
+| Key encoder | Future `SEND_KEYS` for interactive stdin |
+
+### Design chosen
+
+- One **session terminal** per session (all bytes): `SCREEN`, replies, cwd,
+  exit codes, markers.
+- One **capture terminal** per command (bytes between its markers): its
+  rendered text is the command output.
+
+### Trade-offs
+
+| Pro | Con |
+|-----|-----|
+| Accurate output (progress bars, TUIs) | Build needs Zig 0.17.x |
+| Exit codes and cwd from standard OSC sequences | Static linking makes the release binary ~14 MB |
+| Bounded memory (byte-based scrollback limits) | Extra CPU per byte (negligible for shell use) |
+| C ABI usable from C++ without bindings | Young 1.x library |
+
+Full design: [TerminalEmulation.md](TerminalEmulation.md).
