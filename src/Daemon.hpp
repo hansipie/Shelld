@@ -26,8 +26,16 @@ namespace shelld
         Daemon(const Daemon &) = delete;
         Daemon &operator=(const Daemon &) = delete;
 
+        /// Accepts clients until stop() is called (or a signal is notified).
         void run();
-        void stop();
+
+        /// Requests shutdown. Async-signal-safe and callable from any thread:
+        /// it only writes to the wake pipe watched by run().
+        void stop() noexcept;
+
+        /// Write end of the wake pipe. A signal handler may write one byte (the
+        /// signal number) to it to request shutdown.
+        int stop_notify_fd() const { return wake_pipe_[1]; }
 
         // Session management
         std::shared_ptr<PTYSession> create_session(const std::string &name);
@@ -36,21 +44,31 @@ namespace shelld
         std::vector<std::string> list_sessions();
 
     private:
+        /// One client connection and the thread serving it
+        struct ClientHandler
+        {
+            std::thread thread;
+            int fd{-1};       // Closed (and set to -1) under handlers_mutex_
+            bool done{false}; // Set under handlers_mutex_ when the thread is about to exit
+        };
+
+        void spawn_handler(int client_fd);
         void handle_client(int client_fd);
-        void process_command(int client_fd, const std::string &command);
+        void finish_handler(ClientHandler &handler);
+        std::string process_command(const std::string &command, bool &stop_requested);
         void cleanup_finished_handlers();
 
         std::string socket_path_;
         std::unique_ptr<UnixSocket> socket_;
-        std::atomic<bool> running_{false};
+        int wake_pipe_[2]{-1, -1};
 
         // Session storage with mutex protection
         std::mutex sessions_mutex_;
         std::unordered_map<std::string, std::shared_ptr<PTYSession>> sessions_;
 
-        // Thread pool for client handlers
+        // Client handler threads (list: nodes stay put while threads use them)
         std::mutex handlers_mutex_;
-        std::list<std::thread> client_handlers_;
+        std::list<ClientHandler> client_handlers_;
         std::atomic<size_t> active_handlers_{0};
         static constexpr size_t MAX_HANDLERS = 10;
     };

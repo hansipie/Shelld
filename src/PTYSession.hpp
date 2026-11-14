@@ -11,6 +11,7 @@
 #include <chrono>
 #include <unordered_map>
 #include <vector>
+#include <deque>
 
 #include "VirtualTerminal.hpp"
 
@@ -111,7 +112,9 @@ namespace shelld
 
         /// Starts an async job and returns its ID
         /// @param command Command to execute
-        /// @param timeout Maximum execution time (default: 10 minutes)
+        /// @param timeout Maximum execution time (default: 10 minutes), counted from
+        ///        the moment the shell starts the command, not while it is queued.
+        ///        An expired command is interrupted (SIGINT, then SIGTERM, SIGKILL).
         /// @return Job ID for tracking
         uint64_t start_job(const std::string &command,
                            std::chrono::milliseconds timeout = std::chrono::minutes(10));
@@ -127,7 +130,8 @@ namespace shelld
         /// @return Output string or nullopt if job not found or not ready
         std::optional<std::string> get_job_output(uint64_t job_id, bool partial = false);
 
-        /// Cancels a running job by sending SIGINT
+        /// Cancels a job. A queued job is removed before it runs; the running one
+        /// is interrupted (SIGINT, then SIGTERM, SIGKILL if it does not stop).
         /// @param job_id Job ID to cancel
         /// @return true if job was cancelled, false if not found or already finished
         bool cancel_job(uint64_t job_id);
@@ -143,15 +147,25 @@ namespace shelld
 
     private:
         /// Output of one command, rendered by its own virtual terminal.
-        /// Created when the command is sent, filled between its start and end
+        /// Created when the command is queued, filled between its start and end
         /// markers, and removed once its result has been collected.
         struct Capture
         {
             std::unique_ptr<VirtualTerminal> terminal; // Live while the command runs
+            std::optional<std::chrono::steady_clock::time_point> dispatched_at;
             bool started{false};
             bool finished{false};
+            bool failed{false}; // Never ran to completion (write error, shell exited)
             std::string output; // Final rendered output
             std::optional<int> exit_code;
+        };
+
+        /// A command waiting for the shell. Only one command is in the shell at a
+        /// time, so queued commands can still be cancelled before they run.
+        struct PendingCommand
+        {
+            uint64_t marker_id;
+            std::string command;
         };
 
         /// Marker parsed from a private OSC sequence (OSC 6973;S|E;<id>)
@@ -174,8 +188,33 @@ namespace shelld
         /// Updates working_directory_ from the terminal's OSC 7 value.
         void update_pwd_from_terminal();
 
+        /// Queues a command (its capture, if any, must already be registered) and
+        /// dispatches it right away when the shell is idle. Caller holds no lock.
+        void enqueue_command(uint64_t marker_id, const std::string &command);
+
+        /// Sends the next queued command if the shell is idle. Caller holds no lock.
+        void dispatch_next();
+
         /// Wraps a command with start/end markers and writes it to the PTY.
         bool send_wrapped_command(uint64_t marker_id, const std::string &command);
+
+        /// Removes a command that has not been dispatched yet. Returns true if it
+        /// was still queued. Caller holds output_mutex_.
+        bool remove_pending(uint64_t marker_id);
+
+        /// Interrupts the command running in the shell, escalating if it does not
+        /// stop. Caller holds output_mutex_.
+        void request_termination();
+
+        /// Advances a pending termination (SIGINT -> SIGTERM -> SIGKILL -> release
+        /// the shell). Caller holds output_mutex_.
+        void escalate_termination();
+
+        /// Signals the foreground program (Ctrl+C equivalent for SIGINT).
+        void signal_foreground(int signum);
+
+        /// Marks every unfinished command and job as failed once the shell is gone.
+        void on_shell_exit();
 
         /// Renders the current output of a capture (empty if not started yet).
         /// Caller must hold output_mutex_.
@@ -189,10 +228,11 @@ namespace shelld
         static void on_unknown_sequence(GhosttyTerminal, void *userdata,
                                         const GhosttyTerminalUnknownSequence *sequence);
 
-        /// Job monitor thread function - checks job completion status
-        void job_monitor_thread_func();
+        /// Scheduler thread: dispatches queued commands, tracks job completion,
+        /// enforces timeouts and auto-cleans old jobs
+        void scheduler_thread_func();
 
-        /// Checks if a specific job has completed
+        /// Checks if a specific job has completed. Caller holds jobs_mutex_.
         void check_job_completion(Job &job);
 
         /// Sends a signal to bash's child processes only (not bash itself)
@@ -203,9 +243,10 @@ namespace shelld
         pid_t bash_pid_{-1};
         std::string slave_name_;
 
-        // Reader thread for asynchronous output capture
+        // Threads stop when stopping_ is set; shell_running_ drops when bash exits
         std::unique_ptr<std::thread> reader_thread_;
-        std::atomic<bool> running_{false};
+        std::atomic<bool> stopping_{false};
+        std::atomic<bool> shell_running_{false};
 
         // Terminal emulation state, all guarded by output_mutex_
         std::mutex output_mutex_;
@@ -217,6 +258,13 @@ namespace shelld
         std::optional<int> last_exit_code_;              // Set by on_semantic_prompt
         bool pwd_changed_{false};                        // Set by on_pwd_changed
 
+        // Command scheduling, guarded by output_mutex_
+        std::condition_variable scheduler_cv_;
+        std::deque<PendingCommand> pending_; // Not sent to the shell yet
+        uint64_t busy_marker_{0};            // Sent, end marker not seen yet (0 = idle)
+        int termination_stage_{0};           // 0 = none, 1 = SIGINT, 2 = SIGTERM, 3 = SIGKILL
+        std::chrono::steady_clock::time_point next_escalation_;
+
         // Session state
         std::string name_;
         mutable std::string working_directory_;
@@ -226,11 +274,11 @@ namespace shelld
         // Counter for unique per-command markers (shared by EXEC and jobs)
         std::atomic<uint64_t> marker_counter_{0};
 
-        // Async job tracking
+        // Async job tracking (lock order: jobs_mutex_ before output_mutex_)
         std::mutex jobs_mutex_;
         std::unordered_map<uint64_t, Job> jobs_;
         std::atomic<uint64_t> job_counter_{0};
-        std::unique_ptr<std::thread> job_monitor_thread_;
+        std::unique_ptr<std::thread> scheduler_thread_;
     };
 
 } // namespace shelld

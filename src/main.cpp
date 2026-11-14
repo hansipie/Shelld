@@ -2,31 +2,56 @@
 #include <csignal>
 #include <cerrno>
 #include <cstring>
+#include <memory>
+#include <unistd.h>
 #include <sys/wait.h>
 #include "Daemon.hpp"
 #include "Version.hpp"
 
-std::unique_ptr<shelld::Daemon> g_daemon;
-
-void signal_handler(int signal)
+namespace
 {
-    std::cout << "\nReceived signal " << signal << ", shutting down..." << std::endl;
-    if (g_daemon)
-    {
-        g_daemon->stop();
-    }
-}
+    // Write end of the daemon's wake pipe, or -1 when no daemon is running
+    volatile sig_atomic_t g_stop_fd = -1;
 
-void sigchld_handler(int)
-{
-    // Reap zombie child processes
-    int saved_errno = errno;
-    while (waitpid(-1, nullptr, WNOHANG) > 0)
+    extern "C" void termination_handler(int signal_number)
     {
-        // Continue reaping
+        // Async-signal-safe only: hand the signal to Daemon::run(), which logs
+        // it and shuts down from normal thread context.
+        int saved_errno = errno;
+        int fd = g_stop_fd;
+        if (fd >= 0)
+        {
+            unsigned char byte = static_cast<unsigned char>(signal_number);
+            ssize_t ignored = write(fd, &byte, 1);
+            (void)ignored;
+        }
+        errno = saved_errno;
     }
-    errno = saved_errno;
-}
+
+    extern "C" void sigchld_handler(int)
+    {
+        // Reap zombie child processes
+        int saved_errno = errno;
+        while (waitpid(-1, nullptr, WNOHANG) > 0)
+        {
+            // Continue reaping
+        }
+        errno = saved_errno;
+    }
+
+    void install_handler(int signal_number, void (*handler)(int), int flags)
+    {
+        struct sigaction sa{};
+        sa.sa_handler = handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = flags;
+        if (sigaction(signal_number, &sa, nullptr) < 0)
+        {
+            std::cerr << "Warning: Failed to set handler for signal " << signal_number << ": "
+                      << strerror(errno) << std::endl;
+        }
+    }
+} // namespace
 
 int main(int argc, char *argv[])
 {
@@ -36,25 +61,16 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    // Setup signal handlers for graceful shutdown
-    std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
+    // Graceful shutdown on SIGINT/SIGTERM
+    install_handler(SIGINT, termination_handler, SA_RESTART);
+    install_handler(SIGTERM, termination_handler, SA_RESTART);
 
-    // Ignore SIGPIPE to prevent daemon termination when writing to closed sockets
-    // This is critical: when a client disconnects before we send a response,
-    // write() would trigger SIGPIPE and kill the entire daemon process.
-    // With SIG_IGN, write() will return -1 with errno=EPIPE instead.
+    // Ignore SIGPIPE to prevent daemon termination when writing to closed sockets.
+    // Session shells restore the default disposition before exec.
     std::signal(SIGPIPE, SIG_IGN);
 
-    // Setup SIGCHLD handler to reap zombie processes
-    struct sigaction sa;
-    sa.sa_handler = sigchld_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
-    if (sigaction(SIGCHLD, &sa, nullptr) < 0)
-    {
-        std::cerr << "Warning: Failed to set SIGCHLD handler" << std::endl;
-    }
+    // Reap zombie processes
+    install_handler(SIGCHLD, sigchld_handler, SA_RESTART | SA_NOCLDSTOP);
 
     std::string socket_path = "/tmp/shelld.sock";
     if (argc > 1)
@@ -65,16 +81,22 @@ int main(int argc, char *argv[])
     std::cout << "Starting " << shelld::version_string() << " (PTY mode) on " << socket_path
               << std::endl;
 
+    int exit_code = 0;
+    std::unique_ptr<shelld::Daemon> daemon;
     try
     {
-        g_daemon = std::make_unique<shelld::Daemon>(socket_path);
-        g_daemon->run();
+        daemon = std::make_unique<shelld::Daemon>(socket_path);
+        g_stop_fd = daemon->stop_notify_fd();
+        daemon->run();
     }
     catch (const std::exception &e)
     {
         std::cerr << "Error: " << e.what() << std::endl;
-        return 1;
+        exit_code = 1;
     }
 
-    return 0;
+    // Detach the signal handler from the daemon before destroying it
+    g_stop_fd = -1;
+    daemon.reset();
+    return exit_code;
 }
