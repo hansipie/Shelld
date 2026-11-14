@@ -117,7 +117,26 @@ namespace shelld
 
         std::string response;
 
-        if (action == "CREATE")
+        // Job commands need "<session> <job_id>". Reject a request that lacks either
+        // one instead of acting on an unset job id.
+        if (action == "JOB_STATUS" || action == "JOB_OUTPUT" || action == "JOB_CANCEL" ||
+            action == "JOB_CLEANUP")
+        {
+            std::istringstream probe(command);
+            std::string skipped_action, probe_session;
+            uint64_t probe_job_id;
+            if (!(probe >> skipped_action >> probe_session >> probe_job_id))
+            {
+                response = "ERROR: Usage: " + action + " <session> <job_id>" +
+                           (action == "JOB_OUTPUT" ? " [partial]" : "") + "\n";
+            }
+        }
+
+        if (!response.empty())
+        {
+            // Usage error already set; sent below.
+        }
+        else if (action == "CREATE")
         {
             std::string name;
             iss >> std::ws;
