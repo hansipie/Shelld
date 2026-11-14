@@ -48,7 +48,7 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DGHOSTTY_STATIC -I$HOME/.local/
 # Manual testing via nc
 echo "CREATE mysession" | nc -U /tmp/shelld.sock
 echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
-echo "EXEC_ASYNC mysession 'sleep 10 && echo Done'" | nc -U /tmp/shelld.sock
+echo "EXEC_ASYNC mysession sleep 10 && echo Done" | nc -U /tmp/shelld.sock   # no quotes around the command
 echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
 echo "JOB_OUTPUT mysession 1 partial" | nc -U /tmp/shelld.sock
 echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock

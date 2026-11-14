@@ -1,0 +1,162 @@
+# Changelog
+
+All notable changes to Shelld are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+> The repository has no release tags yet. Versions before 2.0.0 were
+> reconstructed from the git history: 0.1.0 is the version set in
+> `src/CMakeLists.txt` at the C++ rewrite, and 1.0.0 is the version announced
+> in `docs/README.md` for the PTY + async release (CMake still said 0.1.0 then).
+
+## [Unreleased]
+
+### Changed
+
+- `examples/parallel_jobs.sh` creates one session per command
+  (`<prefix>_job1`, `<prefix>_job2`, ...) so the jobs really run in parallel
+  (jobs of one session share a single bash and run one after another). Each
+  session starts in the caller's directory and is destroyed on exit, including
+  on Ctrl+C. The first argument is now a session prefix.
+- `examples/stream_job.sh` exits with the job's own exit code when the job
+  ends `FAILED` (1 if unknown), and shows failures in red.
+- Both example scripts clear the screen only when writing to a terminal, so
+  they work in CI (no `TERM`) and with redirected output.
+
+### Fixed
+
+- `examples/parallel_jobs.sh` stopped after the first completed job:
+  `((count++))` returned status 1 under `set -e` when the counter was 0. Later
+  jobs were neither reported nor cleaned up, and the script always failed.
+- The example scripts no longer exit silently when a request fails (for
+  example `ERROR: Session not found`): `grep` failures under `set -e` are
+  handled and the daemon's answer is printed.
+- `examples/stream_job.sh` cancels and removes its job if it is interrupted.
+- Commands containing `\r` or `%` are printed verbatim by the example scripts.
+- Protocol examples in `examples/README.md`, `CLAUDE.md` and
+  `docs/ASYNC_COMMANDS.md` no longer wrap commands in quotes. Bash received
+  the quotes literally, so the jobs failed with exit code 127.
+
+### Documentation
+
+- Document in `examples/README.md` and `docs/ASYNC_COMMANDS.md` that jobs of
+  one session run one after another, that `JOB_OUTPUT partial` returns full
+  snapshots, and the `FAILED` state with `exit_code=`.
+- Fix the troubleshooting entry on `JOB_CANCEL`: cancelling a job that is still
+  waiting its turn interrupts the job running in the same session.
+
+- Rewrite the README usage guide: socket clients (`nc`, `socat`) and a
+  Python/uv `shc` helper for systems without netcat, synchronous and
+  asynchronous workflows, `SCREEN`, tips and limitations.
+- Replace the README architecture diagram with one that matches the code
+  (one thread per client, one PTYSession per session, reader and job monitor
+  threads, session and capture terminals).
+
+## [2.0.0] - 2026-11-14
+
+### Added
+
+- Terminal emulation with [libghostty-vt](https://lib.ghostty.org/vt/) 1.0,
+  linked statically (`VirtualTerminal` RAII wrapper). PTY output is rendered
+  by a VT emulator instead of being stripped with a regex, so `\r` progress
+  bars, colors, line erases and cursor moves come out as a terminal shows them.
+- `SCREEN <name>` command: returns a `# screen=primary|alternate cols= rows=
+  cursor=` header followed by the visible rows of the session terminal, which
+  works for full-screen programs (top, vim, less).
+- Exit codes: each command reports its exit code through OSC 133;D.
+  `JOB_STATUS` now returns `<STATE> elapsed_ms=<n> [exit_code=<n>]`.
+- Replies to terminal queries (cursor position report, device attributes)
+  are written back to the PTY, so programs that query the terminal no longer
+  hang.
+- `--version` / `-V` option and `VERSION` protocol command, both printing
+  `shelld <version> (libghostty-vt <version>)`. The version comes from
+  `project(VERSION)` in CMake through a generated `Version.hpp`.
+- `docs/TerminalEmulation.md`: design of the terminal emulation layer, the
+  command wrapping protocol, `SCREEN` and the libghostty-vt build steps.
+
+### Changed
+
+- Command boundaries use invisible private OSC 6973 markers instead of echoed
+  `__SHELLD_START_<id>__` / `__SHELLD_END_<id>__` strings.
+- The working directory is tracked through OSC 7 (percent-encoded `$PWD`)
+  instead of parsing an echoed `__PWD__:` line.
+- Each command's output is rendered by its own capture terminal (16 MiB
+  scrollback), and the session terminal keeps a 2 MiB scrollback. This
+  replaces the 1000-chunk output ring buffer.
+- The `FAILED` job state is now used: a job that exits with a non-zero code
+  ends as `FAILED` instead of `COMPLETED`.
+- Bash runs with `--noediting`, empty `PS1`/`PS2` and `TERM=xterm-256color`.
+  Readline no longer echoes commands, so the first output line is no longer
+  skipped.
+- Sessions start with a 120x40 PTY instead of the default 0x0 size.
+- `JOB_CANCEL` sends SIGINT only to bash's child processes, so the session
+  survives a cancellation.
+- The build requires libghostty-vt (found through pkg-config) and Zig 0.17.x
+  to build that library.
+- Documentation updated for the new output pipeline (`ASYNC_COMMANDS.md`,
+  `Brainstorm.md`, `ProcessExecution.md`, `docs/README.md`, `CLAUDE.md`).
+
+### Fixed
+
+- A command that reads stdin no longer swallows the end-marker line and hangs
+  the session until the timeout. The command is now sent inside a `{ ...; }`
+  group, so bash reads the whole block before running it.
+- `EXEC` and async jobs no longer share overlapping marker IDs: one
+  per-session counter now serves both.
+- Multi-line constructs no longer print a `PS2` prompt into the output.
+
+### Removed
+
+- `strip_ansi_codes()` and the regex-based output parsing.
+
+## [1.0.0] - 2026-01-23
+
+### Added
+
+- `PTYSession`: persistent bash sessions running in a pseudo-terminal, with
+  support for interactive programs, job control, environment variables and
+  working directory persistence.
+- `INTERRUPT <name>` (send SIGINT to the session) and
+  `SETENV <name> <key> <value>` commands.
+- Concurrent client handling: one thread per client connection (max 10).
+- `SIGCHLD` handler that reaps zombie child processes.
+- Asynchronous job execution: `EXEC_ASYNC`, `JOB_STATUS`, `JOB_OUTPUT`
+  (with `partial` mode for pseudo-streaming), `JOB_LIST`, `JOB_CANCEL` and
+  `JOB_CLEANUP`. Job states `RUNNING`, `COMPLETED`, `TIMEOUT`, `CANCELLED`,
+  with a 10-minute default timeout and automatic cleanup one hour after a job
+  finishes.
+- Example scripts: `examples/stream_job.sh` (pseudo-streaming client) and
+  `examples/parallel_jobs.sh` (parallel job monitor).
+- Test suite in `tests/`: API commands, simple commands, directory changes,
+  long-running async commands, and a `run_all_tests.sh` runner.
+- Timestamped debug logging (`get_timestamp()`).
+- Documentation: `QUICKSTART.md`, `docs/ASYNC_COMMANDS.md`, `docs/README.md`,
+  `docs/ProcessExecution.md` (popen vs fork/exec vs PTY), and architecture
+  notes in `CLAUDE.md`.
+
+### Changed
+
+- The Daemon executes commands through `PTYSession` instead of the
+  popen-based `Session` (which remains in the tree as dead code).
+- Improved error handling for client communication: `SIGPIPE` is ignored and
+  write errors no longer crash the daemon.
+- Documentation moved from `Docs/` to `docs/`.
+- `PTYSession.cpp` reformatted.
+
+## [0.1.0] - 2026-01-21
+
+### Added
+
+- C++17 rewrite of the daemon: Unix socket server (`UnixSocket` RAII
+  wrapper), session map, and a plain-text protocol with `CREATE`, `LIST`,
+  `EXEC`, `DESTROY`, `HELP` and `EXIT`.
+- popen-based `Session` with tracking of the working directory between
+  commands.
+- CMake build.
+- Command execution logging and better pipe resource management.
+
+### Removed
+
+- The initial Rust prototype (tokio, portable-pty, axum HTTP API), started on
+  2026-01-19 and replaced by the C++ implementation on 2026-01-20.
