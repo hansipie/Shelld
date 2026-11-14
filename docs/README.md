@@ -70,7 +70,7 @@ working directory are captured, or plan to extend the terminal features.
 ### [ProcessExecution.md](ProcessExecution.md)
 **Process execution approaches (popen, fork/exec, PTY)**
 
-Analysis that led to the PTY design, with an update on terminal emulation.
+Why Shelld runs bash behind a PTY, and what each approach costs.
 
 ---
 

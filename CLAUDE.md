@@ -159,7 +159,6 @@ Auto-cleanup after 1 hour. Default timeout: 10 minutes.
 - **Cancellation**: SIGINT sent to bash's children
 - **Memory**: Finished job output kept in RAM until cleanup; running output bounded
   by the capture scrollback (~16 MiB, oldest lines dropped beyond)
-- **Working directory**: `cd` via `set_working_directory` bypasses OSC 7 (cached directly)
 - **Job persistence**: Lost on daemon restart
 
 ## Language
