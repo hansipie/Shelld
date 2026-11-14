@@ -1,0 +1,42 @@
+# Shelld C++ style (clang-format 23.1.5, run through: uvx clang-format==23.1.5)
+# Format:  cmake --build src/build --target format
+# Check:   cmake --build src/build --target format-check
+---
+Language: Cpp
+BasedOnStyle: LLVM
+Standard: c++17
+
+# Layout
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+ContinuationIndentWidth: 4
+
+# Allman braces: every brace on its own line
+BreakBeforeBraces: Allman
+
+# Namespace content is indented, access modifiers sit at class level
+NamespaceIndentation: All
+AccessModifierOffset: -4
+
+# switch: case labels aligned with the switch keyword
+IndentCaseLabels: false
+
+# References and pointers bind to the name: const std::string &name
+PointerAlignment: Right
+ReferenceAlignment: Pointer
+
+# Keep one-line accessors in class bodies: const T &name() const { return name_; }
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+
+# Keep the include order chosen by hand (some headers depend on it)
+SortIncludes: Never
+
+# Comments
+ReflowComments: true
+SpacesBeforeTrailingComments: 1
+...
