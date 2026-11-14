@@ -90,8 +90,7 @@ src/
 ├── PTYSession.hpp/cpp   # PTY shell session, job tracking, reader thread
 ├── VirtualTerminal.hpp/cpp # RAII wrapper around a libghostty-vt terminal
 ├── Version.hpp.in       # Version header template (from project(VERSION) in CMake)
-├── UnixSocket.hpp/cpp   # Unix socket RAII wrapper
-└── Session.hpp/cpp      # Dead code (legacy popen-based session, unused)
+└── UnixSocket.hpp/cpp   # Unix socket RAII wrapper
 ```
 
 ## Architecture
