@@ -473,8 +473,9 @@ namespace shelld
             }
 
             auto session = get_session(session_name);
-            std::fprintf(stderr, "[DEBUG] SETENV command for session: %s, key: %s, value: %s\n",
-                         session_name.c_str(), key.c_str(), value.c_str());
+            // Never log the value: environment variables often hold secrets.
+            std::fprintf(stderr, "[DEBUG] SETENV command for session: %s, key: %s\n",
+                         session_name.c_str(), key.c_str());
             if (session)
             {
                 try
