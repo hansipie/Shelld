@@ -101,7 +101,12 @@ void Daemon::process_command(int client_fd, const std::string& command) {
 
     if (action == "CREATE") {
         std::string name;
-        iss >> name;
+        iss >> std::ws;
+        std::getline(iss, name);
+        // Trim trailing whitespace
+        while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) {
+            name.pop_back();
+        }
 
         std::fprintf(stderr, "[DEBUG] CREATE command for session name: %s\n", name.c_str());
         if (name.empty()) {
@@ -188,7 +193,11 @@ void Daemon::process_command(int client_fd, const std::string& command) {
                     case shelld::JobState::TIMEOUT: state_str = "TIMEOUT"; break;
                     case shelld::JobState::CANCELLED: state_str = "CANCELLED"; break;
                 }
-                response = state_str + " elapsed_ms=" + std::to_string(info->elapsed_ms) + "\n";
+                response = state_str + " elapsed_ms=" + std::to_string(info->elapsed_ms);
+                if (info->exit_code) {
+                    response += " exit_code=" + std::to_string(*info->exit_code);
+                }
+                response += "\n";
             } else {
                 response = "ERROR: Job not found\n";
             }
@@ -283,6 +292,27 @@ void Daemon::process_command(int client_fd, const std::string& command) {
             response = "ERROR: Session not found\n";
         }
     }
+    else if (action == "SCREEN") {
+        std::string session_name;
+        iss >> session_name;
+
+        std::fprintf(stderr, "[DEBUG] SCREEN command for session: %s\n", session_name.c_str());
+        auto session = get_session(session_name);
+        if (session) {
+            auto snap = session->screen_snapshot();
+            response = "# screen=" + std::string(snap.alternate_screen ? "alternate" : "primary") +
+                       " cols=" + std::to_string(snap.cols) +
+                       " rows=" + std::to_string(snap.rows) +
+                       " cursor=" + std::to_string(snap.cursor_x) + "," +
+                       std::to_string(snap.cursor_y) + "\n" +
+                       snap.text;
+            if (!snap.text.empty() && snap.text.back() != '\n') {
+                response += "\n";
+            }
+        } else {
+            response = "ERROR: Session not found\n";
+        }
+    }
     else if (action == "INTERRUPT") {
         std::string session_name;
         iss >> session_name;
@@ -336,11 +366,12 @@ void Daemon::process_command(int client_fd, const std::string& command) {
                    "  LIST                       - List all active sessions\n"
                    "  EXEC <name> <cmd>          - Execute command in session (sync, 30s timeout)\n"
                    "  EXEC_ASYNC <name> <cmd>    - Start async job, returns job ID\n"
-                   "  JOB_STATUS <name> <id>     - Get job status (RUNNING/COMPLETED/etc)\n"
+                   "  JOB_STATUS <name> <id>     - Get job status (RUNNING/COMPLETED/FAILED/etc, exit_code)\n"
                    "  JOB_OUTPUT <name> <id> [partial] - Get job output\n"
                    "  JOB_LIST <name>            - List all jobs in session\n"
                    "  JOB_CANCEL <name> <id>     - Cancel running job\n"
                    "  JOB_CLEANUP <name> <id>    - Remove finished job from tracking\n"
+                   "  SCREEN <name>              - Show what the session's terminal displays\n"
                    "  INTERRUPT <name>           - Send SIGINT (Ctrl+C) to session\n"
                    "  SETENV <name> <k> <v>      - Set environment variable\n"
                    "  DESTROY <name>             - Destroy a session\n"

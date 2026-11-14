@@ -34,9 +34,9 @@ output=$(send_command "CREATE $SESSION_NAME")
 assert_contains "$output" "OK" "CREATE should return OK"
 echo ""
 
-# Test CREATE with invalid name (with spaces)
+# Test CREATE with invalid name (invalid character)
 echo -e "${BLUE}[Test 3/7]${NC} Testing CREATE with invalid session name..."
-output=$(send_command "CREATE invalid name")
+output=$(send_command "CREATE invalid!name")
 assert_contains "$output" "ERROR" "CREATE with invalid name should return ERROR"
 echo ""
 

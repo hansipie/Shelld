@@ -94,7 +94,7 @@ echo ""
 
 # Test 9: Test job with incremental output
 echo -e "${BLUE}[Test 9/10]${NC} Testing job with incremental output..."
-output=$(send_command "EXEC_ASYNC $SESSION_NAME 'for i in 1 2 3; do echo Line \$i; sleep 1; done'")
+output=$(send_command "EXEC_ASYNC $SESSION_NAME for i in 1 2 3; do echo Line \$i; sleep 1; done")
 JOB_ID_INCR=$(echo "$output" | grep -oP 'Job \K[0-9]+')
 echo "  Job ID: $JOB_ID_INCR"
 
@@ -114,9 +114,9 @@ echo ""
 
 # Test 10: Test multiple concurrent jobs
 echo -e "${BLUE}[Test 10/10]${NC} Testing multiple concurrent jobs..."
-output1=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 2 && echo Job1")
+output1=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 1 && echo Job1")
 JOB_ID_1=$(echo "$output1" | grep -oP 'Job \K[0-9]+')
-output2=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 2 && echo Job2")
+output2=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 1 && echo Job2")
 JOB_ID_2=$(echo "$output2" | grep -oP 'Job \K[0-9]+')
 echo "  Started jobs: $JOB_ID_1 and $JOB_ID_2"
 
