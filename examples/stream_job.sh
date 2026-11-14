@@ -53,10 +53,9 @@ if [ ! -S "$SOCKET" ]; then
     exit 1
 fi
 
-# Helper function to send command
-send_cmd() {
-    echo "$1" | nc -U "$SOCKET" 2>/dev/null
-}
+# Defines send_cmd (picks nc, shc, socat or Python/uv)
+# shellcheck source=shelld_client.sh
+source "$(dirname "${BASH_SOURCE[0]}")/shelld_client.sh"
 
 # Clear the screen only when writing to a terminal
 is_tty=false

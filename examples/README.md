@@ -16,9 +16,12 @@ This directory contains example scripts demonstrating how to use Shelld's async 
    echo "CREATE mysession" | nc -U /tmp/shelld.sock
    ```
 
-3. **A Unix-socket client**: the scripts use `nc -U` (OpenBSD netcat or
-   nmap-ncat). Without netcat, use `socat` or the `shc` helper described in the
-   [main README](../README.md#talking-to-the-socket) for the manual tests.
+3. **A Unix-socket client**: the scripts source `shelld_client.sh`, which uses
+   the first one found: `nc -U` (OpenBSD netcat or nmap-ncat), the `shc` helper
+   described in the [main README](../README.md#talking-to-the-socket), `socat`,
+   or Python through `uv`. A script cannot see a plain shell function, so for
+   `shc` add `export -f shc` after its definition in `~/.bashrc`. Force a client
+   with `SHELLD_CLIENT=shc` (or `nc`, `socat`, `python`).
 
 > Commands are passed to bash exactly as written after the session name.
 > Do not wrap them in quotes inside the request: `EXEC_ASYNC mysession 'sleep 3'`
