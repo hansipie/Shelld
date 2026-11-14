@@ -125,21 +125,19 @@ namespace shelld
     {
         auto now = std::chrono::system_clock::now();
         auto now_time_t = std::chrono::system_clock::to_time_t(now);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      now.time_since_epoch()) %
-                  1000;
+        auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
 
         std::tm tm_buf;
         localtime_r(&now_time_t, &tm_buf);
 
         std::ostringstream oss;
-        oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S")
-            << '.' << std::setfill('0') << std::setw(3) << ms.count();
+        oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S") << '.' << std::setfill('0')
+            << std::setw(3) << ms.count();
         return oss.str();
     }
 
-    PTYSession::PTYSession(const std::string &name)
-        : name_(name)
+    PTYSession::PTYSession(const std::string &name) : name_(name)
     {
 
         // Initialize working directory from HOME or /tmp
@@ -219,8 +217,7 @@ namespace shelld
         if (bash_pid_ < 0)
         {
             close(master_fd_);
-            throw std::runtime_error("Failed to fork bash: " +
-                                     std::string(strerror(errno)));
+            throw std::runtime_error("Failed to fork bash: " + std::string(strerror(errno)));
         }
 
         if (bash_pid_ == 0)
@@ -302,23 +299,23 @@ namespace shelld
         reader_thread_ = std::make_unique<std::thread>(&PTYSession::reader_thread_func, this);
 
         // Start job monitor thread
-        job_monitor_thread_ = std::make_unique<std::thread>(&PTYSession::job_monitor_thread_func, this);
+        job_monitor_thread_ =
+            std::make_unique<std::thread>(&PTYSession::job_monitor_thread_func, this);
 
         // Define the shell helpers used by the command markers
         std::string init_script = SHELL_INIT_SCRIPT;
         if (write(master_fd_, init_script.c_str(), init_script.size()) < 0)
         {
             std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-            std::fprintf(stderr, "'%s' failed to send init script: %s\n",
-                         name_.c_str(), strerror(errno));
+            std::fprintf(stderr, "'%s' failed to send init script: %s\n", name_.c_str(),
+                         strerror(errno));
         }
 
         // Give bash a moment to start
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
         std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-        std::fprintf(stderr, "'%s' created with PID %d\n",
-                     name_.c_str(), bash_pid_);
+        std::fprintf(stderr, "'%s' created with PID %d\n", name_.c_str(), bash_pid_);
     }
 
     PTYSession::~PTYSession()
@@ -405,8 +402,7 @@ namespace shelld
                     continue; // Interrupted by signal, retry
                 }
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                std::fprintf(stderr, "'%s' select error: %s\n",
-                             name_.c_str(), strerror(errno));
+                std::fprintf(stderr, "'%s' select error: %s\n", name_.c_str(), strerror(errno));
                 running_ = false;
                 break;
             }
@@ -432,8 +428,7 @@ namespace shelld
                 else if (errno != EAGAIN && errno != EINTR)
                 {
                     std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                    std::fprintf(stderr, "'%s' read error: %s\n",
-                                 name_.c_str(), strerror(errno));
+                    std::fprintf(stderr, "'%s' read error: %s\n", name_.c_str(), strerror(errno));
                     running_ = false;
                 }
             }
@@ -450,8 +445,7 @@ namespace shelld
         uint64_t id = ++marker_counter_;
 
         std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-        std::fprintf(stderr, "'%s' executing: %s\n",
-                     name_.c_str(), command.c_str());
+        std::fprintf(stderr, "'%s' executing: %s\n", name_.c_str(), command.c_str());
 
         // Register the capture before the command can produce output
         {
@@ -490,8 +484,7 @@ namespace shelld
             if (!running_ || !is_alive())
             {
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                std::fprintf(stderr, "'%s' bash died during execution\n",
-                             name_.c_str());
+                std::fprintf(stderr, "'%s' bash died during execution\n", name_.c_str());
                 captures_.erase(id);
                 return std::nullopt;
             }
@@ -510,17 +503,14 @@ namespace shelld
         // running it: a program reading stdin (or waiting for a terminal reply)
         // can no longer swallow the end marker line.
         std::string id = std::to_string(marker_id);
-        std::string full_cmd =
-            "printf '\\033]6973;S;%s\\007\\033]133;C\\007' " + id + "; {\n" +
-            command + "\n" +
-            "}; __shelld_end " + id + "\n";
+        std::string full_cmd = "printf '\\033]6973;S;%s\\007\\033]133;C\\007' " + id + "; {\n" +
+                               command + "\n" + "}; __shelld_end " + id + "\n";
 
         ssize_t written = write(master_fd_, full_cmd.c_str(), full_cmd.size());
         if (written < 0)
         {
             std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-            std::fprintf(stderr, "'%s' write failed: %s\n",
-                         name_.c_str(), strerror(errno));
+            std::fprintf(stderr, "'%s' write failed: %s\n", name_.c_str(), strerror(errno));
             return false;
         }
         return true;
@@ -588,8 +578,8 @@ namespace shelld
             catch (const std::exception &e)
             {
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                std::fprintf(stderr, "'%s' capture allocation failed: %s\n",
-                             name_.c_str(), e.what());
+                std::fprintf(stderr, "'%s' capture allocation failed: %s\n", name_.c_str(),
+                             e.what());
                 it->second.started = true;
                 it->second.finished = true;
                 active_capture_id_ = 0;
@@ -635,8 +625,8 @@ namespace shelld
             {
                 working_directory_ = new_pwd;
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                std::fprintf(stderr, "'%s' updated pwd to: %s\n",
-                             name_.c_str(), working_directory_.c_str());
+                std::fprintf(stderr, "'%s' updated pwd to: %s\n", name_.c_str(),
+                             working_directory_.c_str());
             }
         }
     }
@@ -679,8 +669,7 @@ namespace shelld
     void PTYSession::on_unknown_sequence(GhosttyTerminal, void *userdata,
                                          const GhosttyTerminalUnknownSequence *sequence)
     {
-        if (sequence->tag != GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_OSC ||
-            sequence->value.osc.truncated)
+        if (sequence->tag != GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_OSC || sequence->value.osc.truncated)
         {
             return;
         }
@@ -689,8 +678,7 @@ namespace shelld
         std::string content(reinterpret_cast<const char *>(sequence->value.osc.content.ptr),
                             sequence->value.osc.content.len);
         const std::string prefix = MARKER_OSC_PREFIX;
-        if (content.size() < prefix.size() + 3 ||
-            content.compare(0, prefix.size(), prefix) != 0 ||
+        if (content.size() < prefix.size() + 3 || content.compare(0, prefix.size(), prefix) != 0 ||
             content[prefix.size() + 1] != ';')
         {
             return;
@@ -879,8 +867,7 @@ namespace shelld
         }
 
         std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-        std::fprintf(stderr, "'%s' starting job %lu: %s\n",
-                     name_.c_str(), job_id, command.c_str());
+        std::fprintf(stderr, "'%s' starting job %lu: %s\n", name_.c_str(), job_id, command.c_str());
 
         if (!send_wrapped_command(marker_id, command))
         {
@@ -889,7 +876,8 @@ namespace shelld
             jobs_.erase(job_id);
             std::lock_guard<std::mutex> output_lock(output_mutex_);
             captures_.erase(marker_id);
-            throw std::runtime_error("Failed to write command to PTY: " + std::string(strerror(saved_errno)));
+            throw std::runtime_error("Failed to write command to PTY: " +
+                                     std::string(strerror(saved_errno)));
         }
 
         return job_id;
@@ -922,9 +910,10 @@ namespace shelld
         info.state = job.state;
 
         // Calculate elapsed time
-        auto end_time = (job.state == JobState::RUNNING) ? std::chrono::steady_clock::now() : job.end_time;
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            end_time - job.start_time);
+        auto end_time =
+            (job.state == JobState::RUNNING) ? std::chrono::steady_clock::now() : job.end_time;
+        auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(end_time - job.start_time);
         info.elapsed_ms = static_cast<uint64_t>(elapsed.count());
         info.exit_code = job.exit_code;
         info.has_output = !job.accumulated_output.empty();
@@ -1001,8 +990,7 @@ namespace shelld
             }
 
             std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-            std::fprintf(stderr, "'%s' cancelled job %lu\n",
-                         name_.c_str(), job_id);
+            std::fprintf(stderr, "'%s' cancelled job %lu\n", name_.c_str(), job_id);
             return true;
         }
 
@@ -1044,8 +1032,8 @@ namespace shelld
     {
         // Send signal only to bash's direct children (not bash itself) using
         // /proc/PID/task/PID/children so that bash keeps running for future jobs.
-        std::string path = "/proc/" + std::to_string(bash_pid_) +
-                           "/task/" + std::to_string(bash_pid_) + "/children";
+        std::string path = "/proc/" + std::to_string(bash_pid_) + "/task/" +
+                           std::to_string(bash_pid_) + "/children";
         std::ifstream f(path);
         bool found = false;
         if (f.is_open())
@@ -1086,11 +1074,11 @@ namespace shelld
             for (auto it = jobs_.begin(); it != jobs_.end();)
             {
                 if (it->second.state != JobState::RUNNING &&
-                    std::chrono::duration_cast<std::chrono::hours>(now - it->second.end_time).count() >= 1)
+                    std::chrono::duration_cast<std::chrono::hours>(now - it->second.end_time)
+                            .count() >= 1)
                 {
                     std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                    std::fprintf(stderr, "'%s' auto-cleanup job %lu\n",
-                                 name_.c_str(), it->first);
+                    std::fprintf(stderr, "'%s' auto-cleanup job %lu\n", name_.c_str(), it->first);
                     it = jobs_.erase(it);
                 }
                 else
@@ -1123,14 +1111,14 @@ namespace shelld
             captures_.erase(cap);
 
             // A non-zero exit status reported by the shell means failure
-            job.state = (job.exit_code && *job.exit_code != 0) ? JobState::FAILED
-                                                               : JobState::COMPLETED;
+            job.state =
+                (job.exit_code && *job.exit_code != 0) ? JobState::FAILED : JobState::COMPLETED;
             job.end_time = std::chrono::steady_clock::now();
             job.output_ready = true;
 
             std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-            std::fprintf(stderr, "'%s' job %lu finished (exit code %d)\n",
-                         name_.c_str(), job.id, job.exit_code.value_or(-1));
+            std::fprintf(stderr, "'%s' job %lu finished (exit code %d)\n", name_.c_str(), job.id,
+                         job.exit_code.value_or(-1));
             return;
         }
 
@@ -1145,8 +1133,7 @@ namespace shelld
             job.output_ready = true;
 
             std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-            std::fprintf(stderr, "'%s' job %lu timed out\n",
-                         name_.c_str(), job.id);
+            std::fprintf(stderr, "'%s' job %lu timed out\n", name_.c_str(), job.id);
         }
     }
 
