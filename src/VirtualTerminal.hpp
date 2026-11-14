@@ -65,8 +65,6 @@ namespace shelld
         /// Sets a terminal option (callbacks, userdata...). See ghostty_terminal_set().
         bool set_option(GhosttyTerminalOption option, const void *value);
 
-        GhosttyTerminal handle() const { return terminal_; }
-
     private:
         std::string render(const GhosttySelection *selection, bool unwrap) const;
 

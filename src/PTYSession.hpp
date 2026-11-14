@@ -23,9 +23,6 @@ namespace shelld
     /// Escapes a string for use in single-quoted bash strings
     std::string escape_shell_single_quotes(const std::string &input);
 
-    /// Escapes a string for use in double-quoted bash strings
-    std::string escape_shell_double_quotes(const std::string &input);
-
     /// Returns current timestamp in format "YYYY-MM-DD HH:MM:SS.mmm"
     std::string get_timestamp();
 
@@ -91,30 +88,18 @@ namespace shelld
         /// Returns the session name
         const std::string &name() const { return name_; }
 
-        /// Returns the current working directory
-        const std::string &working_directory() const;
-
         /// Executes a command in this session
         /// Returns std::optional with output, or std::nullopt on failure.
         /// On failure, @p error (if given) receives a human-readable reason.
         std::optional<std::string> execute(const std::string &command,
                                            std::string *error = nullptr);
 
-        /// Sets the working directory
-        bool set_working_directory(const std::string &path);
-
         /// Sets an environment variable
         /// Throws std::invalid_argument if key is invalid
         void set_env(const std::string &key, const std::string &value);
 
-        /// Gets an environment variable
-        std::optional<std::string> get_env(const std::string &key) const;
-
         /// Sends a signal to the bash process group (e.g., SIGINT for Ctrl+C)
         bool send_signal(int signum);
-
-        /// Sets the terminal window size
-        bool set_window_size(unsigned short rows, unsigned short cols);
 
         /// Returns true if the session is still active
         bool is_alive() const;
@@ -130,11 +115,6 @@ namespace shelld
         /// @return Job ID for tracking
         uint64_t start_job(const std::string &command,
                            std::chrono::milliseconds timeout = std::chrono::minutes(10));
-
-        /// Gets the current state of a job
-        /// @param job_id Job ID to query
-        /// @return Job state or nullopt if job not found
-        std::optional<JobState> get_job_state(uint64_t job_id);
 
         /// Gets detailed information about a job
         /// @param job_id Job ID to query
