@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(shelld VERSION 0.1.0 LANGUAGES CXX)
+project(shelld VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,10 @@ set(SOURCES
 
 # Exécutable principal
 add_executable(shelld ${SOURCES})
+
+# Version header generated from project(VERSION)
+configure_file(Version.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/Version.hpp @ONLY)
+target_include_directories(shelld PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # Warnings stricts (comme clippy en Rust)
 target_compile_options(shelld PRIVATE

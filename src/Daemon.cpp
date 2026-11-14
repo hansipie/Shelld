@@ -1,4 +1,5 @@
 #include "Daemon.hpp"
+#include "Version.hpp"
 #include <iostream>
 #include <sstream>
 #include <cstring>
@@ -359,6 +360,10 @@ void Daemon::process_command(int client_fd, const std::string& command) {
         std::fprintf(stderr, "[DEBUG] DESTROY command for session name: %s\n", name.c_str());
         response = destroy_session(name) ? "OK: Session destroyed\n" : "ERROR: Session not found\n";
     }
+    else if (action == "VERSION") {
+        std::fprintf(stderr, "[DEBUG] VERSION command received\n");
+        response = version_string() + "\n";
+    }
     else if (action == "HELP") {
         std::fprintf(stderr, "[DEBUG] HELP command received\n");
         response = "Available commands:\n"
@@ -375,6 +380,7 @@ void Daemon::process_command(int client_fd, const std::string& command) {
                    "  INTERRUPT <name>           - Send SIGINT (Ctrl+C) to session\n"
                    "  SETENV <name> <k> <v>      - Set environment variable\n"
                    "  DESTROY <name>             - Destroy a session\n"
+                   "  VERSION                    - Show shelld and libghostty-vt versions\n"
                    "  HELP                       - Show this help message\n"
                    "  EXIT                       - Stop the daemon\n";
     }
