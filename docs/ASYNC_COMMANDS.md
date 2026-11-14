@@ -103,50 +103,48 @@ Every async job progresses through a state machine:
 ```
 
 - **RUNNING**: Job currently executing
-- **COMPLETED**: Job finished successfully
+- **COMPLETED**: Job finished with exit code 0
+- **FAILED**: Job finished with a non-zero exit code (reported through OSC 133;D)
 - **TIMEOUT**: Job exceeded configured timeout (default: 10 minutes)
 - **CANCELLED**: Job terminated by user via `JOB_CANCEL`
-- **FAILED**: Job encountered an error (currently unused, reserved for future)
 
 #### 2. Output Accumulation
 
-Output is captured continuously by the reader thread and stored in the job's `accumulated_output`:
+Output is interpreted by terminal emulators (libghostty-vt). Each job gets its
+own **capture terminal**, which receives only the bytes between the job's start
+and end markers. The job's output is the plain text rendered by that terminal,
+so carriage returns, colors, line erases and cursor moves come out as a real
+terminal would display them. See [TerminalEmulation.md](TerminalEmulation.md)
+for the full design.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                 OUTPUT BUFFER FLOW                       │
+│                 OUTPUT CAPTURE FLOW                      │
 └─────────────────────────────────────────────────────────┘
 
 PTY Output Stream
       │
-      │  "line1\n"
-      │  "line2\n"
       ▼
-┌──────────────┐
-│ Reader Thread│────> Ring Buffer (max 1000 entries)
-└──────────────┘              │
-                              │
-                              ▼
-                    ┌────────────────────┐
-                    │  Job Monitor Thread│
-                    └─────────┬──────────┘
-                              │
-                              │  (every 500ms)
-                              │
-                              ▼
-                    Search for markers:
-                    - __SHELLD_START_<id>__
-                    - __SHELLD_END_<id>__
-                              │
-                              ▼
-                    ┌──────────────────────┐
-                    │ Job.accumulated_output│
-                    └──────────────────────┘
-                              │
-                              │  Client polls via
-                              ▼  JOB_OUTPUT
-                         Client receives
-                         partial/full output
+┌──────────────┐   all bytes    ┌────────────────────────┐
+│ Reader Thread│──────────────> │ Session terminal       │
+└──────┬───────┘                │ (SCREEN, cwd, replies, │
+       │                        │  markers, exit codes)  │
+       │ bytes between          └────────────────────────┘
+       │ OSC 6973;S;<id> and OSC 6973;E;<id>
+       ▼
+┌────────────────────────┐
+│ Capture terminal <id>  │──── at end marker: rendered to text,
+└───────────┬────────────┘     exit code stored, terminal freed
+            │
+            ▼  (every 500ms)
+┌────────────────────┐
+│ Job Monitor Thread │──── copies output + exit code into the Job,
+└─────────┬──────────┘     sets COMPLETED / FAILED / TIMEOUT
+          │
+          │  Client polls via JOB_OUTPUT
+          ▼  (partial = live render of the capture terminal)
+     Client receives
+     partial/full output
 ```
 
 #### 3. Pseudo-Streaming
@@ -178,23 +176,24 @@ Unlike true streaming (WebSocket, Server-Sent Events), this system uses **pollin
 │  │                │  │                   │              │
 │  │ while(running) │  │ while(running)    │              │
 │  │   read PTY     │  │   sleep 500ms     │              │
-│  │   strip ANSI   │  │   for each job:   │              │
-│  │   push to buf  │  │     check_job()   │              │
+│  │   feed VT      │  │   for each job:   │              │
+│  │   apply marker │  │     check_job()   │              │
 │  │   notify CV    │  │   auto-cleanup    │              │
 │  └────────────────┘  └──────────────────┘              │
 │          │                     │                         │
 │          ▼                     ▼                         │
 │  ┌──────────────┐     ┌───────────────┐                │
-│  │output_buffer_│     │   jobs_ map   │                │
-│  │  (deque)     │     │ <id -> Job>   │                │
+│  │ screen_ +    │     │   jobs_ map   │                │
+│  │ captures_    │     │ <id -> Job>   │                │
 │  └──────────────┘     └───────────────┘                │
 │          │                     │                         │
 │          └─────────────────────┘                         │
 │                    │                                     │
 │                    ▼                                     │
-│            Protected by mutexes:                        │
-│            - output_mutex_                              │
-│            - jobs_mutex_                                │
+│            Protected by mutexes (lock order):           │
+│            1. jobs_mutex_                               │
+│            2. output_mutex_                             │
+│            3. state_mutex_                              │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -209,13 +208,16 @@ struct Job {
     JobState state;                        // Current state (enum)
     std::chrono::steady_clock::time_point start_time;
     std::chrono::steady_clock::time_point end_time;
-    std::string start_marker;              // "__SHELLD_START_<id>__"
-    std::string end_marker;                // "__SHELLD_END_<id>__"
-    std::string accumulated_output;        // Output captured so far
+    uint64_t marker_id;                    // Identifies the job's capture terminal
+    std::string accumulated_output;        // Rendered output, set once finished
+    std::optional<int> exit_code;          // Reported through OSC 133;D
     bool output_ready;                     // Flag for output availability
     std::chrono::milliseconds timeout;     // Max execution time
 };
 ```
+
+While the job runs, its output lives in a `Capture` entry of `captures_`
+(keyed by `marker_id`), which owns the job's capture terminal.
 
 #### Job Tracking Map
 
@@ -232,29 +234,31 @@ Example state:
 
 ### Marker-Based Output Parsing
 
-Commands are wrapped with unique markers for reliable output extraction:
+Commands are wrapped with invisible OSC escape sequences that the session
+terminal reports to Shelld:
 
 ```bash
 # What the client sends:
 EXEC_ASYNC mysession npm run build
 
 # What actually gets executed in bash:
-echo '__SHELLD_START_42__'
+printf '\033]6973;S;%s\007\033]133;C\007' 42; {
 npm run build
-echo '__SHELLD_END_42__'
-echo '__PWD__:'$(pwd)
+}; __shelld_end 42
 
-# Output stream:
-__SHELLD_START_42__
-npm run build                  ← (echoed command, skipped)
-> building project...          ← (actual output)
-> build complete
-__SHELLD_END_42__
-__PWD__:/home/user/project
+# __shelld_end (defined at session start) emits:
+#   OSC 133;D;<exit code>        → exit code
+#   OSC 7;file://host/<cwd>      → working directory (percent-encoded)
+#   OSC 6973;E;42                → end marker
 
-# Parsed result stored in Job:
+# Result stored in Job:
 accumulated_output = "> building project...\n> build complete"
+exit_code          = 0
 ```
+
+The markers print nothing, bash runs with `--noediting` (no command echo), and
+the `{ ...; }` group stops a command that reads stdin from swallowing the end
+marker line. Details: [TerminalEmulation.md § Command Wrapping Protocol](TerminalEmulation.md#command-wrapping-protocol).
 
 ### Synchronization & Thread Safety
 
@@ -272,7 +276,7 @@ if (it != jobs_.end()) {
 
 **Critical sections**:
 - Job creation: `start_job()` writes to `jobs_` map
-- Job monitoring: `check_job_completion()` reads output buffer and updates job
+- Job monitoring: `check_job_completion()` collects the finished capture and updates job
 - Job queries: All `get_*()` methods read from `jobs_` map
 
 ### Auto-Cleanup Mechanism
@@ -347,9 +351,11 @@ JOB_STATUS <session_name> <job_id>
 
 **Returns**:
 ```
-<STATE> elapsed_ms=<milliseconds>
+<STATE> elapsed_ms=<milliseconds> [exit_code=<n>]
 ```
-Where `<STATE>` is one of: `RUNNING`, `COMPLETED`, `TIMEOUT`, `CANCELLED`, `FAILED`
+Where `<STATE>` is one of: `RUNNING`, `COMPLETED`, `TIMEOUT`, `CANCELLED`, `FAILED`.
+`exit_code` is present once the shell has reported it (finished jobs, not
+cancelled or timed-out ones). A non-zero exit code gives `FAILED`.
 
 or
 ```
@@ -368,7 +374,11 @@ RUNNING elapsed_ms=5234
 
 # Later...
 $ echo "JOB_STATUS build 1" | nc -U /tmp/shelld.sock
-COMPLETED elapsed_ms=42156
+COMPLETED elapsed_ms=42156 exit_code=0
+
+# A failing command
+$ echo "JOB_STATUS build 2" | nc -U /tmp/shelld.sock
+FAILED elapsed_ms=233 exit_code=2
 ```
 
 ---
@@ -781,7 +791,9 @@ Choose poll intervals based on job characteristics:
 
 ### 2. Memory Management
 
-Each job stores its entire output in RAM. For large outputs:
+While a job runs, its output lives in a capture terminal whose scrollback is
+capped at ~16 MiB (page-granular): beyond that, the oldest lines are dropped.
+Once finished, the rendered text is kept in RAM until cleanup. For large outputs:
 
 ```bash
 # Bad: Stores 1GB of output in memory
@@ -806,20 +818,27 @@ echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
 
 ### 4. Error Detection
 
-Check both status and output for errors:
+Rely on the exit code first, then inspect the output if needed:
 
 ```bash
 status=$(echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock)
 
-if [[ $status =~ COMPLETED ]]; then
+if [[ $status =~ FAILED ]]; then
+    code=$(echo "$status" | grep -oP 'exit_code=\K-?[0-9]+')
+    echo "Job failed with exit code $code"
+    echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
+elif [[ $status =~ COMPLETED ]]; then
     output=$(echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock)
 
-    # Check for error patterns in output
+    # Some tools exit 0 but still print errors
     if echo "$output" | grep -qi error; then
-        echo "Job completed but with errors!"
+        echo "Job completed but printed errors!"
     fi
 fi
 ```
+
+Note that the exit code is the one of the last command in the job, as with any
+shell. Use `set -o pipefail` or `&&` chains when every step matters.
 
 ### 5. Session Isolation
 
@@ -863,23 +882,34 @@ RUNNING elapsed_ms=999999999
 
 **Causes**:
 1. Command is waiting for input (interactive prompt)
-2. End marker not detected (command redirected stdout)
-3. Job monitor thread crashed
+2. A full-screen program is still open (`less`, `vim`, `top`)
+3. A previous command ignored SIGINT and is still reading the terminal
+4. The command has unbalanced quotes or braces, so bash waits for more input
+
+**Diagnose with SCREEN** to see what the terminal displays right now:
+```bash
+$ echo "SCREEN mysession" | nc -U /tmp/shelld.sock
+# screen=alternate cols=120 rows=40 cursor=1,39
+...
+:
+```
+`screen=alternate` means a full-screen program is running. A prompt on the
+last line means the command is waiting for input.
 
 **Solutions**:
 ```bash
 # 1. Use non-interactive flags
 EXEC_ASYNC mysession "apt-get install -y package"  # -y = non-interactive
 
-# 2. Avoid stdout redirects that hide markers
-# Bad:
-EXEC_ASYNC mysession "command > /dev/null"
-# Good:
-EXEC_ASYNC mysession "command 2>&1"
+# 2. Avoid pagers
+EXEC_ASYNC mysession "git --no-pager log"          # or PAGER=cat
 
 # 3. Cancel and cleanup
 echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
 echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
+
+# 4. If the program ignores SIGINT (e.g. less), destroy the session
+echo "DESTROY mysession" | nc -U /tmp/shelld.sock
 ```
 
 ---
@@ -893,9 +923,10 @@ $ echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
 ```
 
 **Causes**:
-1. Ring buffer overflow (job output > 1000 entries)
-2. Output not flushed (buffered in command)
-3. ANSI codes stripped output
+1. Output not flushed (buffered in command)
+2. The program cleared the screen or used the alternate screen (`clear`,
+   `tput reset`, TUIs): the capture shows what the terminal displays at the end
+3. Output larger than the capture scrollback (~16 MiB): oldest lines dropped
 
 **Solutions**:
 ```bash
@@ -1067,13 +1098,14 @@ void PTYSession::check_job_completion(Job& job) {
 
 CREATE <name>                   Create session first
 EXEC_ASYNC <sess> <cmd>         → OK: Job <id>
-JOB_STATUS <sess> <id>          → <STATE> elapsed_ms=<n>
+JOB_STATUS <sess> <id>          → <STATE> elapsed_ms=<n> [exit_code=<n>]
 JOB_OUTPUT <sess> <id> [partial]→ <output>
 JOB_LIST <sess>                 → Jobs: ...
 JOB_CANCEL <sess> <id>          → OK: Job cancelled
 JOB_CLEANUP <sess> <id>         → OK: Job removed
+SCREEN <sess>                   → # screen=... header + visible rows
 
-States: RUNNING | COMPLETED | TIMEOUT | CANCELLED | FAILED
+States: RUNNING | COMPLETED | FAILED (exit code ≠ 0) | TIMEOUT | CANCELLED
 
 Timeouts:
   - Default: 10 minutes (600,000 ms)
