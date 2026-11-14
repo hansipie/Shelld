@@ -54,15 +54,17 @@ side. The three problems of the PTY are handled like this:
 - **Interpreting the stream**: every byte goes through a terminal emulator
   (libghostty-vt). See [TerminalEmulation.md](TerminalEmulation.md).
 - **Knowing when a command ends**: each command is wrapped between private OSC
-  markers and `__shelld_end`, which also reports the exit code and the working
-  directory. See "Command Wrapping Protocol" in the same document.
+  markers; `__shelld_end`, run as `PROMPT_COMMAND`, emits the end marker and
+  also reports the exit code and the working directory. Commands are sent one
+  at a time from a per-session queue. See "Command Wrapping Protocol" in the
+  same document.
 - **Merged stdout and stderr**: accepted. A terminal shows them interleaved, and
   so does the captured output.
 
 ## Trade-offs kept
 
-- A program that ignores `SIGINT` (for example `less`) survives `JOB_CANCEL` and
-  reads later commands as keystrokes. Destroying the session is the way out.
+- A program that ignores `SIGINT` (for example `less`) is only stopped by the
+  SIGTERM/SIGKILL escalation that follows `JOB_CANCEL`, a few seconds later.
 - There is no way to answer an interactive prompt: stdin is not exposed by the
   protocol.
 - One bash per session means jobs of one session run one after the other. Use

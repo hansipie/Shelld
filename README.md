@@ -38,15 +38,16 @@ Current version: 2.0.0
                               │     └─▶ capture terminal (one per command)   │
                               │           EXEC / job output                  │
                               │                                              │
-                              │  job monitor thread (500 ms) → jobs map      │
+                              │  scheduler thread → command queue, jobs map  │
                               └──────────────────────────────────────────────┘
 ```
 
-- **No command queue**: each client connection runs in its own thread and writes
-  its command straight to the session's PTY. Commands sent to the same session
-  run one after the other because bash reads its input in order.
+- **One command queue per session**: each client connection runs in its own
+  thread, but commands for a session wait in a queue and the shell receives the
+  next one only when the previous one has finished. A queued job can therefore be
+  cancelled before it ever runs, and cancelling never hits another job.
 - **One bash per session**: every session has its own PTY, bash process, reader
-  thread and job monitor thread.
+  thread and scheduler thread.
 - **Two kinds of emulators**: the session terminal sees everything (screen
   state, working directory, exit codes, replies to terminal queries); a capture
   terminal per command renders that command's output. See
@@ -160,12 +161,13 @@ shc JOB_OUTPUT dev 1 partial         # output produced so far, without waiting
 shc JOB_STATUS dev 1                 # -> COMPLETED elapsed_ms=51230 exit_code=0
 shc JOB_OUTPUT dev 1                 # full output, once the job has finished
 shc JOB_LIST dev
-shc JOB_CANCEL dev 1                 # sends SIGINT to the job's processes
+shc JOB_CANCEL dev 1                 # drops it if queued, else interrupts it
 shc JOB_CLEANUP dev 1                # frees the job's memory
 ```
 
-- **States**: `RUNNING`, then `COMPLETED`, `FAILED` (non-zero exit code),
-  `TIMEOUT` (10 minutes by default) or `CANCELLED`.
+- **States**: `RUNNING` (queued or executing), then `COMPLETED`, `FAILED`
+  (non-zero exit code, or the shell exited), `TIMEOUT` (10 minutes of execution
+  by default; the command is interrupted) or `CANCELLED`.
 - **Cleanup**: finished jobs are removed automatically after one hour.
 
 Waiting for a job in a script:
@@ -199,10 +201,10 @@ shc INTERRUPT dev                    # Ctrl+C for the whole session
   a script.
 - **No interactive stdin**: nothing can answer a prompt (password, `[y/N]`).
   Use `-y`, `--yes` or similar flags.
-- **Avoid pagers**: a program that ignores SIGINT (such as `less`) keeps running
-  after `JOB_CANCEL` and swallows the following commands. Prevent it with
-  `shc SETENV dev PAGER cat` or `git --no-pager ...`; otherwise `DESTROY` and
-  `CREATE` the session again.
+- **Avoid pagers**: a program that ignores SIGINT (such as `less`) waits for
+  input forever, and `JOB_CANCEL` needs its SIGTERM/SIGKILL escalation (a few
+  seconds) to stop it. Prevent it with `shc SETENV dev PAGER cat` or
+  `git --no-pager ...`.
 - **Balance your quotes**: an unclosed quote leaves bash waiting for more input.
 - **`EXIT` stops the daemon** for every client.
 
@@ -281,11 +283,12 @@ Each command's output is captured as the text the terminal would show for it. Ou
 
 ## Limitations
 
-- **EXEC**: 30-second hard timeout, blocks the caller. Use `EXEC_ASYNC` for longer commands.
-- **Single-line requests**: the daemon reads only the first line of a request, so multi-line commands are truncated.
+- **EXEC**: 30-second hard timeout (including time queued behind other commands), blocks the caller; the command is interrupted when it expires. Use `EXEC_ASYNC` for longer commands.
+- **One command at a time per session**: later commands wait for the current one. Use several sessions to run things in parallel.
+- **Single-line requests**: the daemon reads only the first line of a request (at most 64 KiB, sent within 10 s), so multi-line commands are truncated.
 - **No interactive stdin**: Shelld cannot answer prompts yet.
-- **Programs that ignore SIGINT** (e.g. `less`) keep running after `JOB_CANCEL` and consume later commands as input. Use `PAGER=cat` or `--no-pager` in scripts, or `DESTROY` the session.
-- **Cancellation**: `JOB_CANCEL` sends SIGINT to the child processes of bash. `INTERRUPT` sends SIGINT to the whole session process group.
+- **Cancellation and timeouts**: a queued job is removed before it runs. The running command gets SIGINT (its foreground process group, like Ctrl+C), then SIGTERM after 3 s and SIGKILL after 6 s if it is still running. `INTERRUPT` sends SIGINT to the whole session process group.
+- **`PROMPT_COMMAND`** is read-only inside sessions: Shelld uses it to detect the end of each command.
 - **Output memory**: each command keeps about 16 MiB of scrollback; the oldest lines are dropped beyond that. Job output stays in RAM until cleanup.
 - **Job persistence**: jobs are lost when the daemon restarts.
 - **Concurrency**: at most 10 concurrent client connections.
@@ -293,8 +296,10 @@ Each command's output is captured as the text the terminal would show for it. Ou
 
 ## Security
 
-- **Unix socket**: Filesystem permissions control access
-- **Client UID verification**: Planned feature
+- **Unix socket**: created with mode `0600`, whatever the umask
+- **Client UID verification**: connections from a user other than the daemon's are rejected (`SO_PEERCRED`)
+- **Safe socket path**: shelld refuses to start over a regular file or over a socket another daemon listens on; only a stale socket is replaced, and only its own socket file is removed on exit
+- **No descriptor leaks**: session shells inherit only stdin, stdout and stderr
 
 ## Similar Projects
 

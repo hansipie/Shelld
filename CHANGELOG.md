@@ -32,6 +32,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `JOB_STATUS`, `JOB_OUTPUT`, `JOB_CANCEL` and `JOB_CLEANUP` without a valid
   job id return `ERROR: Usage: ...` instead of acting on an unset id.
 - `SETENV` no longer writes the variable's value to the daemon's debug log.
+- `JOB_CANCEL` of a job waiting its turn removed it but interrupted the job
+  running at that moment, and the cancelled command still ran later. Commands
+  now go through a per-session queue (one command in the shell at a time): a
+  queued job is dropped before it runs, and only the running one is signalled.
+- Cancelled and timed-out commands are really stopped: SIGINT to the
+  terminal's foreground process group, then SIGTERM and SIGKILL. A job timeout
+  counts execution time only; an `EXEC` timeout now interrupts the command.
+  The end marker is emitted from a read-only `PROMPT_COMMAND`, so it also comes
+  after SIGINT made bash abandon the command line.
+- Jobs no longer stay `RUNNING` forever when the session shell exits: they
+  become `FAILED` and keep their output.
+- `EXIT` and SIGINT/SIGTERM now stop the daemon: the accept loop polls a wake
+  pipe. The signal handler only writes to that pipe (it used to log and close
+  the socket from signal context).
+- Idle clients could hold every handler forever: a request must arrive within
+  10 s and a response be read within 30 s. Shutdown wakes blocked handlers.
+- Finished client threads are joined during normal operation instead of
+  accumulating until shutdown.
+- Requests are read up to the newline instead of from a single `read()`, so a
+  fragmented request is no longer misread; requests over 64 KiB are rejected.
+- Responses are written in full; a short write no longer truncates them.
+- Starting the daemon no longer deletes whatever exists at the socket path: a
+  regular file or a socket another daemon listens on makes it fail, and only a
+  stale socket is replaced. On exit, the socket file is removed only if it is
+  still the daemon's own.
+- The socket is created `0600` whatever the umask, and clients running as
+  another user are rejected (`SO_PEERCRED`).
+- Session shells no longer inherit the listening socket, client sockets or
+  other sessions' PTY masters (close-on-exec everywhere, `close_range` in the
+  child). They also get the default SIGPIPE disposition back (`yes | head`
+  works as in a terminal).
+- Destroying a session no longer always waits 1 s: bash gets SIGHUP (it
+  ignores SIGTERM), and an already reaped shell is detected.
 
 ### Removed
 

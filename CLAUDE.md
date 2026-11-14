@@ -99,9 +99,31 @@ src/
 - Unix socket IPC (fast, secure via filesystem permissions)
 - PTY-based sessions for full shell behavior (interactive programs, job control)
 - One reader thread per session feeds PTY output to libghostty-vt terminals (see below)
-- One job monitor thread per session checks async job completion every 500ms
+- One scheduler thread per session: dispatches queued commands, collects job
+  results and enforces timeouts (wakes on each end marker, polls every 200ms)
 - `std::shared_ptr<PTYSession>` + mutex for safe concurrent session access
-- Max 10 concurrent client connections (one thread each)
+- Max 10 concurrent client connections (one thread each); beyond that, clients
+  wait in the listen backlog. Finished handler threads are joined by the accept loop
+- Shutdown (`EXIT`, SIGINT, SIGTERM) goes through a wake pipe polled by the accept
+  loop; the signal handler only writes one byte to it. Pending client sockets are
+  shut down so their handlers return
+
+### Client Requests
+- One request = one line, read until `\n` (or EOF); bytes after the first newline
+  are discarded. Max 64 KiB, must arrive within 10s, else an `ERROR:` response
+- Responses are written in full (non-blocking socket, 30s deadline), then `SHUT_WR`
+
+### Command Queue
+- Every command (EXEC, EXEC_ASYNC, SETENV's `export`) goes through a per-session
+  FIFO; only one command is in the shell at a time (`busy_marker_`). The next one
+  is sent when the end marker of the current one arrives
+- `JOB_CANCEL` of a queued job removes it before it runs; only the running
+  command is ever signalled
+- Termination (cancel, job timeout, EXEC timeout): SIGINT to the terminal's
+  foreground process group, then SIGTERM after 3s, SIGKILL after 6s; after 9s
+  without an end marker the shell is released so the queue cannot stall
+- Job timeout counts from dispatch (queue time excluded); EXEC's 30s includes it
+- Shell exit: every unfinished job becomes `FAILED` (output kept), EXEC waiters fail
 
 ### Terminal Emulation (libghostty-vt)
 - **Session terminal** (`screen_`, 120x40, 2 MiB scrollback): receives every byte.
@@ -116,23 +138,36 @@ src/
   at their exact position in the stream.
 
 ### Command Wrapping
-- Sent as: `printf '<OSC 6973;S;id><OSC 133;C>'; {\n<cmd>\n}; __shelld_end <id>\n`
-- `__shelld_end` (defined at session start) emits `OSC 133;D;$?`, `OSC 7` with the
-  percent-encoded `$PWD`, then `OSC 6973;E;id`
+- Sent as: `__shelld_id=<id>; printf '<OSC 6973;S;id><OSC 133;C>' <id>; {\n<cmd>\n}\n`
+- `__shelld_end` (defined at session start) is a read-only `PROMPT_COMMAND`: when
+  bash is back at its prompt and `$__shelld_id` is set, it emits `OSC 133;D;$?`,
+  `OSC 7` with the percent-encoded `$PWD`, then `OSC 6973;E;id`. Running at the
+  prompt means the end marker also comes when SIGINT makes bash abandon the line
+  (a trailing `; __shelld_end` would be skipped)
 - Private OSC 6973 markers are received through the unknown-sequence callback
-- `{ ...; }` grouping makes bash read the whole command before running it, so a
-  program reading stdin cannot swallow the end marker line
+- `{ ... }` grouping makes bash read the whole command before running it, so a
+  program reading stdin cannot swallow part of the wrapper
 - Marker IDs come from one per-session counter shared by EXEC and jobs
 - PTY echo disabled via `tcsetattr`; bash launched `--norc --noprofile --noediting`
   (no readline echo), empty `PS1`/`PS2`, `TERM=xterm-256color`
 
 ### Thread Safety
 - `state_mutex_` + `output_mutex_` protect PTYSession public methods
-- `jobs_mutex_` protects job map (`std::unordered_map<uint64_t, Job>`)
+- `output_mutex_` also guards the command queue (`pending_`, `busy_marker_`)
+- `jobs_mutex_` protects job map (`std::unordered_map<uint64_t, Job>`);
+  lock order is `jobs_mutex_` before `output_mutex_`
 - Atomic counters for command and job IDs
 - `sessions_mutex_` protects Daemon session map
 
 ### Security
+- Socket file created `0600`; clients whose `SO_PEERCRED` uid differs from the
+  daemon's are rejected (any client can run commands as the daemon user)
+- An existing socket path is replaced only if it is a stale socket (connect gets
+  `ECONNREFUSED`); a regular file or a live daemon makes startup fail. On exit the
+  file is unlinked only if its inode is still ours
+- Every daemon descriptor is close-on-exec, and the shell child also runs
+  `close_range(3, ...)`: shells only get stdin/stdout/stderr. The child restores
+  default SIGPIPE and an empty signal mask
 - Session names validated: `[A-Za-z0-9_-]{1,64}`
 - Shell commands escaped in single quotes: `'cmd'` → `'\''cmd'\''`
 - Env var keys validated: `^[A-Za-z_][A-Za-z0-9_]*$`
@@ -150,13 +185,18 @@ Auto-cleanup after 1 hour. Default timeout: 10 minutes.
 
 ## Known Limitations
 
-- **EXEC**: 30-second hard timeout, blocks caller
+- **EXEC**: 30-second hard timeout (queue time included), blocks caller; the
+  command is interrupted when it expires
 - **Async jobs**: Polling-based pseudo-streaming, not real-time
-- **No interactive stdin**: Cannot respond to prompts; programs ignoring SIGINT
-  (e.g. `less`) keep running after `JOB_CANCEL` and eat later commands as keystrokes
+- **One command at a time per session**: a long job delays later EXEC/jobs of the
+  same session (use several sessions for parallelism)
+- **No interactive stdin**: Cannot respond to prompts; a program ignoring SIGINT
+  (e.g. `less`) is only stopped by the SIGTERM/SIGKILL escalation (3-6s)
 - **Single-line requests**: the Daemon only reads the first line of a request,
-  so multi-line commands are truncated (and leave bash waiting for the rest)
-- **Cancellation**: SIGINT sent to bash's children
+  so multi-line commands are truncated
+- **PROMPT_COMMAND** is read-only in sessions (it carries the end marker);
+  `exec`-ing another shell breaks markers until the 9s release
+- **Shutdown** waits for in-flight EXEC requests (at most their 30s timeout)
 - **Memory**: Finished job output kept in RAM until cleanup; running output bounded
   by the capture scrollback (~16 MiB, oldest lines dropped beyond)
 - **Job persistence**: Lost on daemon restart

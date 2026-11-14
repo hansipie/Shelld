@@ -42,16 +42,18 @@ Shelld's async system implements a **job queue pattern** with the following char
     │                         ├───────────────────────────>│
     │                         │                            │
     │                         │  <creates Job object>      │
-    │                         │  <sends cmd to PTY>        │
+    │                         │  <queues cmd for the PTY>  │
     │                         │                            │
     │  OK: Job 42            │                            │
     │<────────────────────────┤                            │
     │                         │                            │
     │ [disconnects]           │                            │
     │                         │                            │
-    │                         │    Job Monitor Thread      │
+    │                         │    Scheduler Thread        │
     │                         │    ─────────────────       │
-    │                         │         (polls every 500ms)│
+    │                         │      (wakes on end marker, │
+    │                         │       polls every 200ms)   │
+    │                         │    ├──> dispatch next cmd  │
     │                         │    ├──> check markers      │
     │                         │    ├──> update state       │
     │                         │    └──> accumulate output  │
@@ -99,14 +101,16 @@ Every async job progresses through a state machine:
   ┌──────────┐    ┌──────────┐    ┌──────────┐   ┌───────────┐
   │COMPLETED │    │  TIMEOUT │    │ CANCELLED│   │  FAILED   │
   └──────────┘    └──────────┘    └──────────┘   └───────────┘
-   (success)      (>timeout)      (SIGINT)        (error)
+   (success)      (>timeout)     (JOB_CANCEL)   (error / shell exit)
 ```
 
-- **RUNNING**: Job currently executing
+- **RUNNING**: Job queued or currently executing
 - **COMPLETED**: Job finished with exit code 0
-- **FAILED**: Job finished with a non-zero exit code (reported through OSC 133;D)
-- **TIMEOUT**: Job exceeded configured timeout (default: 10 minutes)
-- **CANCELLED**: Job terminated by user via `JOB_CANCEL`
+- **FAILED**: Job finished with a non-zero exit code (reported through OSC 133;D),
+  or the session shell exited before the job finished (output kept)
+- **TIMEOUT**: Job ran longer than its timeout (default: 10 minutes, counted from
+  the moment the shell starts it); the command is interrupted
+- **CANCELLED**: Job removed from the queue, or interrupted, via `JOB_CANCEL`
 
 #### 2. Output Accumulation
 
@@ -136,9 +140,9 @@ PTY Output Stream
 │ Capture terminal <id>  │──── at end marker: rendered to text,
 └───────────┬────────────┘     exit code stored, terminal freed
             │
-            ▼  (every 500ms)
+            ▼  (every 200ms)
 ┌────────────────────┐
-│ Job Monitor Thread │──── copies output + exit code into the Job,
+│ Scheduler Thread   │──── copies output + exit code into the Job,
 └─────────┬──────────┘     sets COMPLETED / FAILED / TIMEOUT
           │
           │  Client polls via JOB_OUTPUT
@@ -153,7 +157,7 @@ Unlike true streaming (WebSocket, Server-Sent Events), this system uses **pollin
 
 | Aspect | True Streaming | Pseudo-Streaming (Shelld) |
 |--------|----------------|---------------------------|
-| Latency | <10ms | 500ms - 2s (depends on poll interval) |
+| Latency | <10ms | 200ms + the client's poll interval |
 | Server push | Yes | No (client pulls) |
 | Connection | Persistent | Multiple short-lived |
 | Complexity | High | Low |
@@ -172,19 +176,21 @@ Unlike true streaming (WebSocket, Server-Sent Events), this system uses **pollin
 │                  PTYSession Instance                     │
 │                                                          │
 │  ┌────────────────┐  ┌──────────────────┐              │
-│  │ Reader Thread  │  │ Job Monitor Thread│              │
+│  │ Reader Thread  │  │ Scheduler Thread  │              │
 │  │                │  │                   │              │
-│  │ while(running) │  │ while(running)    │              │
-│  │   read PTY     │  │   sleep 500ms     │              │
-│  │   feed VT      │  │   for each job:   │              │
-│  │   apply marker │  │     check_job()   │              │
-│  │   notify CV    │  │   auto-cleanup    │              │
+│  │ while(running) │  │ while(!stopping)  │              │
+│  │   read PTY     │  │   wait <= 200ms   │              │
+│  │   feed VT      │  │   escalate kill   │              │
+│  │   apply marker │  │   dispatch next   │              │
+│  │   notify CVs   │  │   check jobs,     │              │
+│  │                │  │   auto-cleanup    │              │
 │  └────────────────┘  └──────────────────┘              │
 │          │                     │                         │
 │          ▼                     ▼                         │
 │  ┌──────────────┐     ┌───────────────┐                │
 │  │ screen_ +    │     │   jobs_ map   │                │
-│  │ captures_    │     │ <id -> Job>   │                │
+│  │ captures_ +  │     │ <id -> Job>   │                │
+│  │ cmd queue    │     │               │                │
 │  └──────────────┘     └───────────────┘                │
 │          │                     │                         │
 │          └─────────────────────┘                         │
@@ -242,11 +248,11 @@ terminal reports to Shelld:
 EXEC_ASYNC mysession npm run build
 
 # What actually gets executed in bash:
-printf '\033]6973;S;%s\007\033]133;C\007' 42; {
+__shelld_id=42; printf '\033]6973;S;%s\007\033]133;C\007' 42; {
 npm run build
-}; __shelld_end 42
+}
 
-# __shelld_end (defined at session start) emits:
+# Back at the prompt, __shelld_end (read-only PROMPT_COMMAND) emits:
 #   OSC 133;D;<exit code>        → exit code
 #   OSC 7;file://host/<cwd>      → working directory (percent-encoded)
 #   OSC 6973;E;42                → end marker
@@ -257,8 +263,13 @@ exit_code          = 0
 ```
 
 The markers print nothing, bash runs with `--noediting` (no command echo), and
-the `{ ...; }` group stops a command that reads stdin from swallowing the end
-marker line. Details: [TerminalEmulation.md § Command Wrapping Protocol](TerminalEmulation.md#command-wrapping-protocol).
+the `{ ... }` group stops a command that reads stdin from swallowing part of
+the wrapper. Because the end marker comes from `PROMPT_COMMAND`, it is emitted
+even when SIGINT makes bash abandon the command line.
+
+The session sends **one command at a time**: EXEC, EXEC_ASYNC and SETENV
+commands wait in a per-session queue, and the next one is written only when the
+end marker of the previous one has arrived. Details: [TerminalEmulation.md § Command Wrapping Protocol](TerminalEmulation.md#command-wrapping-protocol).
 
 ### Synchronization & Thread Safety
 
@@ -281,7 +292,7 @@ if (it != jobs_.end()) {
 
 ### Auto-Cleanup Mechanism
 
-To prevent memory leaks, the job monitor thread automatically removes old jobs:
+To prevent memory leaks, the scheduler thread automatically removes old jobs:
 
 ```cpp
 // Runs every 500ms
@@ -460,7 +471,7 @@ Jobs:
 
 ### JOB_CANCEL
 
-**Purpose**: Cancel a running job by sending SIGINT.
+**Purpose**: Cancel a job, whether it is still queued or already running.
 
 **Syntax**:
 ```
@@ -482,9 +493,12 @@ ERROR: Session not found
 ```
 
 **Behavior**:
-- Sends SIGINT to the bash process group (equivalent to Ctrl+C)
-- Job state changes to CANCELLED
-- **Warning**: SIGINT affects the entire session, may interrupt other jobs
+- A job still waiting in the session queue is removed: it never runs
+- The running job gets SIGINT on the terminal's foreground process group
+  (equivalent to Ctrl+C), then SIGTERM after 3 s and SIGKILL after 6 s if it
+  is still running
+- Only the cancelled job is affected; other jobs keep their place in the queue
+- Job state changes to CANCELLED immediately, with the output displayed so far
 
 **Example**:
 ```bash
@@ -726,7 +740,8 @@ OK: Job 1
 $ echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
 TIMEOUT elapsed_ms=600500
 
-# Output will be whatever was captured before timeout
+# The command was interrupted at the timeout (SIGINT, then SIGTERM/SIGKILL);
+# the next queued command then runs. Output is whatever was captured before.
 $ echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
 (empty or partial output)
 ```
@@ -856,8 +871,8 @@ echo "CREATE test_session" | nc -U /tmp/shelld.sock
 echo "EXEC_ASYNC build_session npm run build" | nc -U /tmp/shelld.sock
 echo "EXEC_ASYNC test_session npm test" | nc -U /tmp/shelld.sock
 
-# Bad: Shared session (npm test waits for the build, and JOB_CANCEL on one
-# job sends SIGINT to whatever bash is currently running in that session)
+# Less parallel: Shared session (npm test waits in the queue until the build
+# has finished)
 echo "EXEC_ASYNC shared npm run build" | nc -U /tmp/shelld.sock
 echo "EXEC_ASYNC shared npm test" | nc -U /tmp/shelld.sock
 ```
@@ -893,7 +908,7 @@ RUNNING elapsed_ms=999999999
 **Causes**:
 1. Command is waiting for input (interactive prompt)
 2. A full-screen program is still open (`less`, `vim`, `top`)
-3. A previous command ignored SIGINT and is still reading the terminal
+3. The job is still queued behind another command of the same session
 4. The command has unbalanced quotes or braces, so bash waits for more input
 
 **Diagnose with SCREEN** to see what the terminal displays right now:
@@ -918,7 +933,8 @@ EXEC_ASYNC mysession git --no-pager log          # or PAGER=cat
 echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
 echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
 
-# 4. If the program ignores SIGINT (e.g. less), destroy the session
+# 4. A program ignoring SIGINT (e.g. less) is stopped by SIGTERM/SIGKILL a few
+#    seconds after JOB_CANCEL; DESTROY the session as a last resort
 echo "DESTROY mysession" | nc -U /tmp/shelld.sock
 ```
 
@@ -979,28 +995,12 @@ EXEC mysession pgrep -f long_task.sh
 
 ---
 
-### Problem: SIGINT cancels wrong job
+### Note: JOB_CANCEL only affects its own job
 
-**Symptoms**: Cancelled job 2, but job 1 was the one stopped.
-
-**Cause**: `JOB_CANCEL` sends SIGINT to the child processes of the session's
-bash, that is, to whatever command is running right now. Jobs of one session
-run one after another: while job 1 runs, job 2 is already `RUNNING` but still
-waiting its turn, so cancelling job 2 interrupts job 1.
-
-**Solution**:
-
-Use separate sessions for independent jobs:
-
-```bash
-echo "CREATE session1" | nc -U /tmp/shelld.sock
-echo "CREATE session2" | nc -U /tmp/shelld.sock
-echo "EXEC_ASYNC session1 job1.sh" | nc -U /tmp/shelld.sock
-echo "EXEC_ASYNC session2 job2.sh" | nc -U /tmp/shelld.sock
-
-# Now cancelling session1 won't affect session2
-echo "JOB_CANCEL session1 1" | nc -U /tmp/shelld.sock
-```
+Earlier versions wrote every command straight to bash, so cancelling a job
+that was still waiting its turn interrupted the job running at that moment,
+and the cancelled command ran anyway later. Commands now wait in a per-session
+queue: a queued job is removed, and only the running job is ever signalled.
 
 ---
 

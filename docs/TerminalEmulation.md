@@ -162,19 +162,21 @@ started: capture terminal allocated, becomes active
 finished: output rendered, exit code stored, terminal freed
    │
    ▼
-collected by execute() or the job monitor, then erased
+collected by execute() or the scheduler thread, then erased
 ```
 
 A capture that is abandoned (EXEC timeout, `JOB_CANCEL`, `JOB_TIMEOUT`,
 `JOB_CLEANUP`) is erased right away. Later bytes and markers for its ID are
-ignored.
+ignored. Its command is removed from the queue if it has not run yet, or
+interrupted if it is running. If the shell exits, every unfinished capture is
+marked failed and keeps what it displayed.
 
 ### Locking
 
 | Mutex | Protects | Order |
 |-------|----------|-------|
 | `jobs_mutex_` | `jobs_` map | 1 |
-| `output_mutex_` | both terminals, `captures_`, marker state | 2 |
+| `output_mutex_` | both terminals, `captures_`, marker state, command queue | 2 |
 | `state_mutex_` | working directory, env vars | 3 |
 
 Locks are always taken in that order. The reader thread never takes
@@ -187,25 +189,41 @@ Locks are always taken in that order. The reader thread never takes
 At session start, bash is launched with
 `--norc --noprofile --noediting`, with empty `PS1` and `PS2`, and with
 `TERM=xterm-256color`. `--noediting` turns readline off, so input lines are no
-longer echoed. Shelld then defines two helpers:
+longer echoed. Shelld then defines two helpers and installs the second one as a
+read-only `PROMPT_COMMAND`:
 
 ```bash
 __shelld_urlenc() { ... }                 # percent-encode a path for OSC 7
 __shelld_end() {
     local rc=$?
-    printf '\033]133;D;%d\007\033]7;file://%s%s\007\033]6973;E;%s\007' \
-        "$rc" "${HOSTNAME:-localhost}" "$(__shelld_urlenc "$PWD")" "$1"
+    if [ -n "$__shelld_id" ]; then
+        printf '\033]133;D;%d\007\033]7;file://%s%s\007\033]6973;E;%s\007' \
+            "$rc" "${HOSTNAME:-localhost}" "$(__shelld_urlenc "$PWD")" "$__shelld_id"
+        __shelld_id=
+    fi
     return $rc
 }
+readonly PROMPT_COMMAND=__shelld_end
 ```
 
 Every command is sent as:
 
 ```bash
-printf '\033]6973;S;%s\007\033]133;C\007' 42; {
+__shelld_id=42; printf '\033]6973;S;%s\007\033]133;C\007' 42; {
 <command>
-}; __shelld_end 42
+}
 ```
+
+**Why `PROMPT_COMMAND`?** Bash runs it each time it is back at its prompt,
+including after SIGINT made it abandon a command line. A `; __shelld_end 42`
+at the end of the line would be skipped in that case, so the end of a
+cancelled command would never be seen. The variable is read-only so that a
+command cannot disable the markers.
+
+**One command at a time**: commands wait in a per-session queue and the next
+one is written only when the end marker of the previous one has arrived. This
+makes it possible to cancel a queued command before it runs, and to signal only
+the command that is actually running.
 
 | Sequence | Meaning |
 |----------|---------|
@@ -217,7 +235,7 @@ printf '\033]6973;S;%s\007\033]133;C\007' 42; {
 
 All of these are invisible: they update terminal state but print nothing.
 
-**Why the `{ ...; }` group?** Bash reads input line by line. Without the
+**Why the `{ ... }` group?** Bash reads input line by line. Without the
 group, a command that reads stdin (`read`, a program waiting for a terminal
 reply) consumed the next line, which was the end marker, and the session hung
 until the timeout. With the group, bash reads the whole block before running
@@ -319,11 +337,11 @@ Notes:
 
 ## Limitations
 
-- **Programs that ignore SIGINT** (`less`, some TUIs) keep running after
-  `JOB_CANCEL` and read later commands as keystrokes. The session must be
-  destroyed.
+- **Programs that ignore SIGINT** (`less`, some TUIs) are only stopped by the
+  SIGTERM (after 3 s) or SIGKILL (after 6 s) that follow `JOB_CANCEL`. Later
+  commands wait in the queue meanwhile instead of being read as keystrokes.
 - **Single-line requests**: the Daemon reads only the first line of a request,
-  so multi-line commands are truncated and leave bash waiting for the rest.
+  so multi-line commands are truncated.
 - **Capture size**: output beyond the capture scrollback (~16 MiB, page-granular)
   drops the oldest lines.
 - **Fixed geometry**: sessions start at 120x40 and no protocol command resizes

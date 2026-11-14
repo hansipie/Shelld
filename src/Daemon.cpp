@@ -2,8 +2,11 @@
 #include "Version.hpp"
 #include <iostream>
 #include <sstream>
+#include <chrono>
 #include <cstring>
 #include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -11,105 +14,434 @@
 namespace shelld
 {
 
+    namespace
+    {
+        using Clock = std::chrono::steady_clock;
+
+        /// Largest accepted request line (the command included)
+        constexpr size_t MAX_REQUEST_BYTES = 64 * 1024;
+
+        /// A client must send its whole request line within this delay
+        constexpr auto REQUEST_TIMEOUT = std::chrono::seconds(10);
+
+        /// A client must read the whole response within this delay
+        constexpr auto RESPONSE_TIMEOUT = std::chrono::seconds(30);
+
+        int remaining_ms(Clock::time_point deadline)
+        {
+            auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+            return left.count() > 0 ? static_cast<int>(left.count()) : 0;
+        }
+
+        enum class ReadStatus
+        {
+            OK,
+            CLOSED,    // Peer closed before sending anything
+            TOO_LARGE, // No newline within MAX_REQUEST_BYTES
+            TIMEOUT,   // Request incomplete when the deadline passed
+            ERROR
+        };
+
+        /// Reads one request line (up to the first '\n', or EOF) from a
+        /// non-blocking socket. Bytes after the first newline are ignored.
+        ReadStatus read_request(int fd, std::string &request)
+        {
+            const auto deadline = Clock::now() + REQUEST_TIMEOUT;
+            std::string buffer;
+            char chunk[4096];
+
+            while (true)
+            {
+                size_t newline = buffer.find('\n');
+                if (newline != std::string::npos)
+                {
+                    if (newline > MAX_REQUEST_BYTES)
+                    {
+                        return ReadStatus::TOO_LARGE;
+                    }
+                    request = buffer.substr(0, newline);
+                    return ReadStatus::OK;
+                }
+                if (buffer.size() > MAX_REQUEST_BYTES)
+                {
+                    return ReadStatus::TOO_LARGE;
+                }
+
+                ssize_t n = read(fd, chunk, sizeof(chunk));
+                if (n > 0)
+                {
+                    buffer.append(chunk, static_cast<size_t>(n));
+                    continue;
+                }
+                if (n == 0)
+                {
+                    // EOF ends the request even without a trailing newline
+                    if (buffer.empty())
+                    {
+                        return ReadStatus::CLOSED;
+                    }
+                    if (buffer.size() > MAX_REQUEST_BYTES)
+                    {
+                        return ReadStatus::TOO_LARGE;
+                    }
+                    request = std::move(buffer);
+                    return ReadStatus::OK;
+                }
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                if (errno != EAGAIN && errno != EWOULDBLOCK)
+                {
+                    return ReadStatus::ERROR;
+                }
+
+                int timeout = remaining_ms(deadline);
+                if (timeout == 0)
+                {
+                    return buffer.empty() ? ReadStatus::CLOSED : ReadStatus::TIMEOUT;
+                }
+                pollfd pfd{fd, POLLIN, 0};
+                if (poll(&pfd, 1, timeout) < 0 && errno != EINTR)
+                {
+                    return ReadStatus::ERROR;
+                }
+            }
+        }
+
+        /// Writes the whole response to a non-blocking socket, then half-closes
+        /// it so the client sees the end of the response. Returns false if the
+        /// client went away or did not read it in time.
+        bool send_response(int fd, const std::string &response)
+        {
+            const auto deadline = Clock::now() + RESPONSE_TIMEOUT;
+            size_t sent = 0;
+
+            while (sent < response.size())
+            {
+                ssize_t n = send(fd, response.data() + sent, response.size() - sent, MSG_NOSIGNAL);
+                if (n > 0)
+                {
+                    sent += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR)
+                {
+                    continue;
+                }
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+                {
+                    if (errno != EPIPE && errno != ECONNRESET)
+                    {
+                        std::fprintf(stderr, "[WARNING] Write to client failed: %s\n",
+                                     strerror(errno));
+                    }
+                    return false;
+                }
+
+                int timeout = remaining_ms(deadline);
+                if (timeout == 0)
+                {
+                    std::fprintf(stderr,
+                                 "[WARNING] Client did not read its response in time "
+                                 "(%zu of %zu bytes sent)\n",
+                                 sent, response.size());
+                    return false;
+                }
+                pollfd pfd{fd, POLLOUT, 0};
+                if (poll(&pfd, 1, timeout) < 0 && errno != EINTR)
+                {
+                    return false;
+                }
+            }
+
+            shutdown(fd, SHUT_WR); // Signal client that response is complete
+            return true;
+        }
+
+        /// Reads and drops what the client still sends (extra lines, the rest of
+        /// an oversized request) until it closes, for a bounded time and size.
+        /// Closing a socket with unread input resets the connection, which can
+        /// make the client lose the response it has not read yet.
+        void discard_input(int fd)
+        {
+            constexpr size_t MAX_DISCARD_BYTES = 4 * 1024 * 1024;
+            const auto deadline = Clock::now() + std::chrono::seconds(1);
+            char chunk[4096];
+            size_t discarded = 0;
+
+            while (discarded < MAX_DISCARD_BYTES)
+            {
+                ssize_t n = read(fd, chunk, sizeof(chunk));
+                if (n > 0)
+                {
+                    discarded += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                {
+                    return; // Client closed, or the connection is gone
+                }
+                int timeout = remaining_ms(deadline);
+                if (timeout == 0)
+                {
+                    return;
+                }
+                pollfd pfd{fd, POLLIN, 0};
+                if (poll(&pfd, 1, timeout) < 0 && errno != EINTR)
+                {
+                    return;
+                }
+            }
+        }
+
+        /// Only the user running the daemon may use it: any client can run
+        /// arbitrary commands with the daemon's privileges.
+        bool peer_is_authorized(int fd)
+        {
+            ucred cred{};
+            socklen_t len = sizeof(cred);
+            if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0)
+            {
+                return false;
+            }
+            return cred.uid == geteuid();
+        }
+    } // namespace
+
     Daemon::Daemon(const std::string &socket_path)
         : socket_path_(socket_path), socket_(std::make_unique<UnixSocket>(socket_path))
     {
+        // Wake pipe: stop() and signal handlers write to it to interrupt run().
+        // Non-blocking so a writer can never block, close-on-exec so shells
+        // do not inherit it.
+        if (pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) < 0)
+        {
+            throw std::runtime_error("Failed to create wake pipe: " + std::string(strerror(errno)));
+        }
     }
 
     Daemon::~Daemon()
     {
         stop();
+        socket_->close();
 
-        // Wait for all handler threads to finish
+        // Wake handlers blocked on client I/O: shutting a socket down makes its
+        // pending poll()/read() return. A handler running EXEC still finishes
+        // that command first (at most the EXEC timeout).
+        std::list<ClientHandler> handlers;
         {
             std::lock_guard<std::mutex> lock(handlers_mutex_);
-            for (auto &t : client_handlers_)
+            for (auto &handler : client_handlers_)
             {
-                if (t.joinable())
+                if (handler.fd >= 0)
                 {
-                    t.join();
+                    shutdown(handler.fd, SHUT_RDWR);
                 }
             }
-            client_handlers_.clear();
+            // splice() keeps the nodes in place: running threads still own them
+            handlers.splice(handlers.end(), client_handlers_);
         }
+        for (auto &handler : handlers)
+        {
+            if (handler.thread.joinable())
+            {
+                handler.thread.join();
+            }
+        }
+
+        close(wake_pipe_[0]);
+        close(wake_pipe_[1]);
     }
 
     void Daemon::run()
     {
-        running_ = true;
         socket_->bind_and_listen();
 
         std::cout << "Daemon listening..." << std::endl;
 
-        while (running_)
+        while (true)
         {
-            // Periodically cleanup finished handlers
             cleanup_finished_handlers();
+
+            // When every handler is busy, leave new clients in the listen
+            // backlog and only watch the wake pipe until a slot frees up.
+            bool can_accept = active_handlers_ < MAX_HANDLERS;
+            pollfd fds[2] = {{wake_pipe_[0], POLLIN, 0},
+                             {socket_->fd(), static_cast<short>(can_accept ? POLLIN : 0), 0}};
+            int ready = poll(fds, 2, can_accept ? 1000 : 100);
+            if (ready < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                std::cerr << "poll failed: " << strerror(errno) << std::endl;
+                break;
+            }
+
+            if (fds[0].revents != 0)
+            {
+                unsigned char bytes[64];
+                ssize_t n;
+                int signal_number = 0;
+                while ((n = read(wake_pipe_[0], bytes, sizeof(bytes))) > 0)
+                {
+                    for (ssize_t i = 0; i < n; ++i)
+                    {
+                        if (bytes[i] != 0)
+                        {
+                            signal_number = bytes[i];
+                        }
+                    }
+                }
+                if (signal_number != 0)
+                {
+                    std::cout << "Received signal " << signal_number << ", shutting down..."
+                              << std::endl;
+                }
+                break;
+            }
+
+            if (!(fds[1].revents & POLLIN))
+            {
+                continue;
+            }
 
             int client_fd = socket_->accept_client();
             if (client_fd < 0)
             {
-                if (running_)
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR &&
+                    errno != ECONNABORTED)
                 {
-                    std::cerr << "Accept failed" << std::endl;
+                    std::cerr << "Accept failed: " << strerror(errno) << std::endl;
+                    // Avoid spinning when out of descriptors
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
                 continue;
             }
 
-            // Wait if too many active handlers
-            while (active_handlers_ >= MAX_HANDLERS && running_)
+            if (!peer_is_authorized(client_fd))
             {
-                cleanup_finished_handlers();
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-
-            if (!running_)
-            {
+                std::fprintf(stderr, "[WARNING] Rejected client owned by another user\n");
                 close(client_fd);
-                break;
+                continue;
             }
 
-            // Spawn handler thread
-            {
-                std::lock_guard<std::mutex> lock(handlers_mutex_);
-                active_handlers_++;
-                client_handlers_.emplace_back(
-                    [this, client_fd]()
-                    {
-                        handle_client(client_fd);
-                        close(client_fd);
-                        active_handlers_--;
-                    });
-            }
+            spawn_handler(client_fd);
+        }
+
+        // The accept loop owns the listener: close it here, once
+        socket_->close();
+        std::cout << "Daemon stopped" << std::endl;
+    }
+
+    void Daemon::stop() noexcept
+    {
+        // Only async-signal-safe operations here
+        int saved_errno = errno;
+        unsigned char byte = 0;
+        ssize_t ignored = write(wake_pipe_[1], &byte, 1); // Full pipe: a wake-up is pending
+        (void)ignored;
+        errno = saved_errno;
+    }
+
+    void Daemon::spawn_handler(int client_fd)
+    {
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        ClientHandler &handler = client_handlers_.emplace_back();
+        handler.fd = client_fd;
+        active_handlers_++;
+        try
+        {
+            // The thread cannot reach finish_handler() before we release the lock
+            handler.thread = std::thread(
+                [this, &handler, client_fd]()
+                {
+                    handle_client(client_fd);
+                    finish_handler(handler);
+                });
+        }
+        catch (const std::system_error &e)
+        {
+            std::fprintf(stderr, "[WARNING] Cannot start client handler: %s\n", e.what());
+            close(client_fd);
+            client_handlers_.pop_back();
+            active_handlers_--;
         }
     }
 
-    void Daemon::stop()
+    void Daemon::finish_handler(ClientHandler &handler)
     {
-        running_ = false;
-        socket_->close();
+        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        // Closed under the lock so the destructor never shuts down a reused fd
+        close(handler.fd);
+        handler.fd = -1;
+        handler.done = true;
+        active_handlers_--;
     }
 
     void Daemon::cleanup_finished_handlers()
     {
-        // Note: std::thread doesn't have a way to check if finished without joining.
-        // For simplicity, we don't actively clean up here - threads are joined in destructor.
-        // A more sophisticated approach would use std::async with std::future.
+        std::list<ClientHandler> finished;
+        {
+            std::lock_guard<std::mutex> lock(handlers_mutex_);
+            for (auto it = client_handlers_.begin(); it != client_handlers_.end();)
+            {
+                auto next = std::next(it);
+                if (it->done)
+                {
+                    finished.splice(finished.end(), client_handlers_, it);
+                }
+                it = next;
+            }
+        }
+        // Done threads are exiting: joining them is immediate
+        for (auto &handler : finished)
+        {
+            if (handler.thread.joinable())
+            {
+                handler.thread.join();
+            }
+        }
     }
 
     void Daemon::handle_client(int client_fd)
     {
-        char buffer[4096];
-        ssize_t bytes_read = read(client_fd, buffer, sizeof(buffer) - 1);
+        std::string request;
+        std::string response;
+        bool stop_requested = false;
 
-        if (bytes_read > 0)
+        switch (read_request(client_fd, request))
         {
-            buffer[bytes_read] = '\0';
-            process_command(client_fd, std::string(buffer));
+        case ReadStatus::OK:
+            response = process_command(request, stop_requested);
+            break;
+        case ReadStatus::TOO_LARGE:
+            response =
+                "ERROR: Request too large (max " + std::to_string(MAX_REQUEST_BYTES) + " bytes)\n";
+            break;
+        case ReadStatus::TIMEOUT:
+            response = "ERROR: Request incomplete (no newline received in time)\n";
+            break;
+        case ReadStatus::CLOSED:
+        case ReadStatus::ERROR:
+            return;
+        }
+
+        if (send_response(client_fd, response))
+        {
+            discard_input(client_fd);
+        }
+
+        if (stop_requested)
+        {
+            stop();
         }
     }
 
-    void Daemon::process_command(int client_fd, const std::string &command)
+    std::string Daemon::process_command(const std::string &command, bool &stop_requested)
     {
         std::istringstream iss(command);
         std::string action;
@@ -533,13 +865,8 @@ namespace shelld
         {
             response = "Daemon shutting down...\n";
             std::fprintf(stderr, "[DEBUG] EXIT command received\n");
-            ssize_t written = write(client_fd, response.c_str(), response.size());
-            if (written < 0 && errno != EPIPE && errno != ECONNRESET)
-            {
-                std::fprintf(stderr, "[WARNING] Write to client failed: %s\n", strerror(errno));
-            }
-            stop();
-            return;
+            // Stopping happens once the response has been sent
+            stop_requested = true;
         }
         else
         {
@@ -547,21 +874,7 @@ namespace shelld
             response = "ERROR: Unknown command. Use HELP for available commands.\n";
         }
 
-        // Write response to client with error handling
-        ssize_t written = write(client_fd, response.c_str(), response.size());
-        if (written < 0)
-        {
-            // Client disconnected or other error - log but don't crash
-            // EPIPE and ECONNRESET are expected when client disconnects early (e.g., timeout)
-            if (errno != EPIPE && errno != ECONNRESET)
-            {
-                std::fprintf(stderr, "[WARNING] Write to client failed: %s\n", strerror(errno));
-            }
-            return; // Don't attempt shutdown() if write failed
-        }
-
-        // Only shutdown if write succeeded
-        shutdown(client_fd, SHUT_WR); // Signal client that response is complete
+        return response;
     }
 
     std::shared_ptr<PTYSession> Daemon::create_session(const std::string &name)
