@@ -326,10 +326,8 @@ Notes:
   so multi-line commands are truncated and leave bash waiting for the rest.
 - **Capture size**: output beyond the capture scrollback (~16 MiB, page-granular)
   drops the oldest lines.
-- **Fixed geometry**: sessions start at 120x40. `PTYSession::set_window_size`
-  resizes both the PTY and the emulator, but no protocol command calls it yet.
-- **`set_working_directory`** sends `cd` without markers, so it updates the
-  cached directory directly instead of through OSC 7.
+- **Fixed geometry**: sessions start at 120x40 and no protocol command resizes
+  them.
 - **Build toolchain**: Zig 0.17.x is required to build the library (not to run
   shelld).
 

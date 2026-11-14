@@ -19,10 +19,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `format-check`, and a `.githooks/pre-commit` hook that rejects unformatted
   staged C++ files (`git config core.hooksPath .githooks`).
 
+### Changed
+
+- `EXEC` failures now say why: `ERROR: Execution failed: <reason>` (session
+  not running, write failure, 30 s timeout with a pointer to `EXEC_ASYNC`, or
+  shell died).
+- `docs/ProcessExecution.md` is rewritten in English and describes the PTY
+  design instead of presenting `popen` as the current approach.
+
+### Fixed
+
+- `JOB_STATUS`, `JOB_OUTPUT`, `JOB_CANCEL` and `JOB_CLEANUP` without a valid
+  job id return `ERROR: Usage: ...` instead of acting on an unset id.
+- `SETENV` no longer writes the variable's value to the daemon's debug log.
+
 ### Removed
 
 - The legacy popen-based `Session` class (`src/Session.hpp`/`.cpp`). It was
   not compiled or referenced since the move to `PTYSession`.
+- Unused functions: `PTYSession::get_env`, `get_job_state`, `set_window_size`,
+  `set_working_directory`, `working_directory`, `escape_shell_double_quotes`
+  and `VirtualTerminal::handle`.
 
 ### Changed
 
