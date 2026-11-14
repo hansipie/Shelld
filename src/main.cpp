@@ -1,8 +1,10 @@
 #include <iostream>
 #include <csignal>
 #include <cerrno>
+#include <cstring>
 #include <sys/wait.h>
 #include "Daemon.hpp"
+#include "Version.hpp"
 
 std::unique_ptr<shelld::Daemon> g_daemon;
 
@@ -23,6 +25,11 @@ void sigchld_handler(int) {
 }
 
 int main(int argc, char* argv[]) {
+    if (argc > 1 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
+        std::cout << shelld::version_string() << std::endl;
+        return 0;
+    }
+
     // Setup signal handlers for graceful shutdown
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
@@ -47,7 +54,8 @@ int main(int argc, char* argv[]) {
         socket_path = argv[1];
     }
 
-    std::cout << "Starting shelld daemon (PTY mode) on " << socket_path << std::endl;
+    std::cout << "Starting " << shelld::version_string() << " (PTY mode) on "
+              << socket_path << std::endl;
 
     try {
         g_daemon = std::make_unique<shelld::Daemon>(socket_path);
