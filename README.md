@@ -1,26 +1,56 @@
 # Shelld
 
-A persistent shell daemon written in C++. Shelld maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
+A persistent shell daemon written in C++17. Shelld maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
+
+Current version: 2.0.0
 
 ## Features
 
 - **Persistent sessions**: Maintains context (environment variables, current directory) between commands
 - **Multiple sessions**: Several independent shells running in parallel
-- **PTY support**: Compatible with interactive programs (vim, less, htop, etc.)
-- **Async job execution**: Run long-duration commands without blocking (NEW ✨)
-- **Pseudo-streaming**: Poll job output for real-time progress updates (NEW ✨)
+- **PTY support**: Compatible with interactive and full-screen programs (vim, less, top, etc.)
+- **Terminal emulation**: Output is rendered by a real VT emulator (libghostty-vt), so carriage-return progress bars, colors and line erases come out as a terminal would show them
+- **Screen snapshots**: Read the current screen of a session, including full-screen programs, with `SCREEN`
+- **Async job execution**: Run long-duration commands without blocking
+- **Pseudo-streaming**: Poll job output for real-time progress updates
+- **Exit codes**: Each job reports its exit code and ends as `COMPLETED` or `FAILED`
 - **Signal handling**: Send SIGINT to running processes
-- **Configurable timeout**: Execution time limit per command (10 min default)
+- **Configurable timeout**: Execution time limit per command (10 min default for async jobs)
 
 ## Architecture
 
 ```
-┌─────────────┐     ┌──────────────────┐     ┌─────────────┐
-│   Client    │────▶│  Daemon (Shell)  │────▶│   PTY/Bash  │
-│  (CLI/API)  │◀────│   - Queue cmds   │◀────│             │
-└─────────────┘     │   - I/O Handling │     └─────────────┘
-                    └──────────────────┘
+┌────────────┐  Unix socket   ┌──────────────────────────────────────────────┐
+│ Client     │  1 cmd / conn  │ Daemon                                       │
+│ (nc, CLI,  │───────────────▶│  accept loop → 1 thread per client (max 10)  │
+│  agent)    │◀───────────────│  sessions map: name → PTYSession             │
+└────────────┘                └──────────────────────┬───────────────────────┘
+                                                     │ one per session
+                              ┌──────────────────────▼───────────────────────┐
+                              │ PTYSession                                   │
+                              │                                              │
+                              │  bash (--noediting) ◀──▶ PTY master          │
+                              │                            │                 │
+                              │  reader thread ◀───────────┘                 │
+                              │     │  libghostty-vt                         │
+                              │     ├─▶ session terminal                     │
+                              │     │     SCREEN, cwd, exit codes, replies   │
+                              │     └─▶ capture terminal (one per command)   │
+                              │           EXEC / job output                  │
+                              │                                              │
+                              │  job monitor thread (500 ms) → jobs map      │
+                              └──────────────────────────────────────────────┘
 ```
+
+- **No command queue**: each client connection runs in its own thread and writes
+  its command straight to the session's PTY. Commands sent to the same session
+  run one after the other because bash reads its input in order.
+- **One bash per session**: every session has its own PTY, bash process, reader
+  thread and job monitor thread.
+- **Two kinds of emulators**: the session terminal sees everything (screen
+  state, working directory, exit codes, replies to terminal queries); a capture
+  terminal per command renders that command's output. See
+  [docs/TerminalEmulation.md](docs/TerminalEmulation.md).
 
 ## Use Cases
 
@@ -28,94 +58,153 @@ A persistent shell daemon written in C++. Shelld maintains shell sessions that p
 - **CI/CD Integration**: Entry point for automation pipelines
 - **Remote execution**: Execute commands remotely via API
 - **IDE/Editors**: Backend for integrated terminals
+- **AI agents**: Drive a shell and read back what a full-screen program displays
 
 ## Installation
 
-From source:
+Shelld needs [libghostty-vt](https://lib.ghostty.org/vt/) (version 1.0 or later) at build time. It is linked statically, so the resulting binary has no runtime dependency on it. Building libghostty-vt requires Zig 0.17.x exactly.
+
+### 1. Build libghostty-vt
+
+Use the release tarball, not the GitHub archive (the archive lacks a file the library build needs):
+
+```bash
+curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz
+tar xzf libghostty-vt-1.0.1.tar.gz && cd libghostty-vt-1.0.1
+zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
+```
+
+### 2. Build shelld
 
 ```bash
 git clone https://github.com/hansipie/shelld.git
 cd shelld/src
 
-# With CMake
-mkdir build && cd build
-cmake ..
-make
-
-# Or direct compilation
-g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
-    main.cpp Daemon.cpp Session.cpp UnixSocket.cpp -pthread
+PKG_CONFIG_PATH=$HOME/.local/lib/pkgconfig cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
+
+Pass `-S` and `-B` explicitly: a stale in-source `src/CMakeCache.txt` makes a plain `cmake ..` from `src/build` pick the wrong source tree.
 
 ## Usage
 
 ### Start the daemon
 
 ```bash
-./shelld
-# Listening on /tmp/shelld.sock
+./build/shelld
+# Starting shelld 2.0.0 (libghostty-vt 1.0.1) (PTY mode) on /tmp/shelld.sock
+# Daemon listening...
+
+./build/shelld /tmp/custom.sock   # custom socket path
 ```
 
-### Commands
-
-#### Synchronous Execution
+Check the installed version:
 
 ```bash
-# Show available commands
-echo "HELP" | nc -U /tmp/shelld.sock
-
-# Create a session
-echo "CREATE mysession" | nc -U /tmp/shelld.sock
-
-# List sessions
-echo "LIST" | nc -U /tmp/shelld.sock
-
-# Execute a command (blocks until done, 30s timeout)
-echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
-
-# Destroy a session
-echo "DESTROY mysession" | nc -U /tmp/shelld.sock
-
-# Stop the daemon
-echo "EXIT" | nc -U /tmp/shelld.sock
+./build/shelld --version
+# shelld 2.0.0 (libghostty-vt 1.0.1)
 ```
 
-#### Asynchronous Execution (NEW ✨)
+`-V` works too.
 
-For long-running commands, use the async API:
+### Talking to the socket
+
+The protocol is plain text over the Unix socket: **one command per connection,
+on a single line**. Any Unix-socket client works:
 
 ```bash
-# Start an async job (returns immediately with job ID)
-echo "EXEC_ASYNC mysession 'npm run build'" | nc -U /tmp/shelld.sock
-# Output: OK: Job 1
-
-# Check job status
-echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
-# Output: RUNNING elapsed_ms=5234
-
-# Get partial output (while running)
-echo "JOB_OUTPUT mysession 1 partial" | nc -U /tmp/shelld.sock
-
-# Get final output (after completion)
-echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
-
-# List all jobs
-echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
-
-# Cancel a running job
-echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
-
-# Cleanup finished job
-echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
+echo "LIST" | nc -U /tmp/shelld.sock                  # netcat (OpenBSD or nmap-ncat)
+echo "LIST" | socat - UNIX-CONNECT:/tmp/shelld.sock   # socat
 ```
 
-**Pseudo-streaming pattern**:
+**No netcat or socat?** Use this small shell function instead. It only needs
+Python, run through [uv](https://docs.astral.sh/uv/) (add it to `~/.bashrc`):
+
 ```bash
-# Use the helper script for automatic polling
-./examples/stream_job.sh mysession "npm run build" 2
+shc() {
+  uv run python -c 'import socket,sys
+s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+s.sendall((sys.argv[2]+"\n").encode()); s.shutdown(socket.SHUT_WR)
+print(b"".join(iter(lambda:s.recv(65536),b"")).decode(),end="")' \
+  "${SHELLD_SOCK:-/tmp/shelld.sock}" "$*"
+}
 ```
 
-See [examples/](examples/) for ready-to-use scripts!
+`SHELLD_SOCK` selects another socket. The examples below use `shc`; with
+netcat, replace `shc X` with `echo "X" | nc -U /tmp/shelld.sock`.
+`shc HELP` lists every command.
+
+### A session, synchronously
+
+```bash
+shc CREATE dev                     # OK: Session created  (name: [A-Za-z0-9_-], 64 chars max)
+shc EXEC dev cd /path/to/project
+shc EXEC dev 'git status --short'
+shc SETENV dev MODE debug          # the variable stays in the session
+shc EXEC dev 'echo $MODE; pwd'     # cwd and env persist from one command to the next
+shc LIST                           # Sessions: - dev
+shc DESTROY dev
+```
+
+- **`EXEC` blocks** until the command finishes, with a **30-second timeout**.
+- **Output goes through a terminal emulator** (libghostty-vt): `\r` progress
+  bars, colors and line erases come out as a terminal would show them, without
+  stray escape codes.
+
+### Long commands, asynchronously
+
+```bash
+shc EXEC_ASYNC dev 'make -j8 2>&1'   # -> OK: Job 1
+shc JOB_STATUS dev 1                 # -> RUNNING elapsed_ms=4200
+shc JOB_OUTPUT dev 1 partial         # output produced so far, without waiting
+shc JOB_STATUS dev 1                 # -> COMPLETED elapsed_ms=51230 exit_code=0
+shc JOB_OUTPUT dev 1                 # full output, once the job has finished
+shc JOB_LIST dev
+shc JOB_CANCEL dev 1                 # sends SIGINT to the job's processes
+shc JOB_CLEANUP dev 1                # frees the job's memory
+```
+
+- **States**: `RUNNING`, then `COMPLETED`, `FAILED` (non-zero exit code),
+  `TIMEOUT` (10 minutes by default) or `CANCELLED`.
+- **Cleanup**: finished jobs are removed automatically after one hour.
+
+Waiting for a job in a script:
+
+```bash
+id=$(shc EXEC_ASYNC dev 'sleep 5 && echo done' | grep -o '[0-9]\+')
+while shc JOB_STATUS dev "$id" | grep -q '^RUNNING'; do sleep 1; done
+shc JOB_STATUS dev "$id"; shc JOB_OUTPUT dev "$id"
+```
+
+For automatic polling, see [examples/stream_job.sh](examples/stream_job.sh)
+and the other scripts in [examples/](examples/).
+
+### SCREEN for full-screen programs
+
+To see what the session terminal displays (top, vim, a TUI...):
+
+```bash
+shc EXEC_ASYNC dev top
+shc SCREEN dev
+# # screen=alternate cols=120 rows=40 cursor=0,0
+# ...visible rows...
+shc INTERRUPT dev                    # Ctrl+C for the whole session
+```
+
+`screen=alternate` means a full-screen program is active.
+
+### Tips
+
+- **One line per request**: chain commands with `&&` or `;`, or put the code in
+  a script.
+- **No interactive stdin**: nothing can answer a prompt (password, `[y/N]`).
+  Use `-y`, `--yes` or similar flags.
+- **Avoid pagers**: a program that ignores SIGINT (such as `less`) keeps running
+  after `JOB_CANCEL` and swallows the following commands. Prevent it with
+  `shc SETENV dev PAGER cat` or `git --no-pager ...`; otherwise `DESTROY` and
+  `CREATE` the session again.
+- **Balance your quotes**: an unclosed quote leaves bash waiting for more input.
+- **`EXIT` stops the daemon** for every client.
 
 ### Protocol
 
@@ -135,28 +224,72 @@ Simple text-based protocol over Unix socket:
 | Command | Description |
 |---------|-------------|
 | `EXEC <name> <cmd>` | Execute command (blocks, 30s timeout) |
-| `INTERRUPT <name>` | Send SIGINT (Ctrl+C) to session |
+| `SCREEN <name>` | Show the visible screen of the session terminal (see below) |
+| `INTERRUPT <name>` | Send SIGINT (Ctrl+C) to the whole session process group |
 | `SETENV <name> <key> <value>` | Set environment variable |
 
-#### Asynchronous Execution (NEW ✨)
+#### Asynchronous Execution
 | Command | Description |
 |---------|-------------|
 | `EXEC_ASYNC <name> <cmd>` | Start async job, returns job ID |
-| `JOB_STATUS <name> <id>` | Get job status (RUNNING/COMPLETED/etc) |
+| `JOB_STATUS <name> <id>` | Get job status: `<STATE> elapsed_ms=<n> [exit_code=<n>]` |
 | `JOB_OUTPUT <name> <id> [partial]` | Get job output |
 | `JOB_LIST <name>` | List all jobs in session |
 | `JOB_CANCEL <name> <id>` | Cancel running job |
 | `JOB_CLEANUP <name> <id>` | Remove finished job |
 
-**Job States**: RUNNING, COMPLETED, TIMEOUT, CANCELLED, FAILED
+**Job States**:
+- `RUNNING`: the job has not finished yet
+- `COMPLETED`: the command exited with code 0
+- `FAILED`: the command exited with a non-zero code (reported as `exit_code=<n>`)
+- `TIMEOUT`: the job exceeded its time limit (10 minutes by default)
+- `CANCELLED`: the job was stopped with `JOB_CANCEL`
 
-📚 **Full documentation**: See [docs/ASYNC_COMMANDS.md](docs/ASYNC_COMMANDS.md) for complete guide with diagrams and examples.
+#### Screen Snapshot
+
+`SCREEN <name>` returns a header line followed by the visible rows of the session terminal:
+
+```
+# screen=primary cols=120 rows=40 cursor=0,0
+...
+```
+
+- `screen`: `primary` normally, `alternate` while a full-screen program (top, vim, less) is running
+- `cols`, `rows`: terminal size (sessions start at 120x40)
+- `cursor`: cursor position as 0-based `x,y`
+
+Use it to see what a full-screen program is displaying, for example from an AI agent driving the session.
+
+📚 **Full documentation**: See [docs/ASYNC_COMMANDS.md](docs/ASYNC_COMMANDS.md) for the complete async guide with diagrams and examples, and [docs/TerminalEmulation.md](docs/TerminalEmulation.md) for how output is interpreted with libghostty-vt.
+
+### Output and Terminal Emulation
+
+Shelld does not strip escape sequences with a regex. PTY output goes through a VT emulator, which:
+
+- renders carriage returns, line erases and cursor movement, so progress bars show their final state;
+- answers terminal queries such as cursor position and device attributes, so programs that ask do not hang;
+- reads the working directory from OSC 7 and the exit code of each command from OSC 133;D.
+
+Each command's output is captured as the text the terminal would show for it. Output is kept in a bounded scrollback per command.
 
 ## Configuration
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| Socket path | Unix socket location | `/tmp/shelld.sock` |
+| Socket path | Unix socket location (first argument of `shelld`) | `/tmp/shelld.sock` |
+| Session geometry | Terminal size of every new session | 120x40 |
+
+## Limitations
+
+- **EXEC**: 30-second hard timeout, blocks the caller. Use `EXEC_ASYNC` for longer commands.
+- **Single-line requests**: the daemon reads only the first line of a request, so multi-line commands are truncated.
+- **No interactive stdin**: Shelld cannot answer prompts yet.
+- **Programs that ignore SIGINT** (e.g. `less`) keep running after `JOB_CANCEL` and consume later commands as input. Use `PAGER=cat` or `--no-pager` in scripts, or `DESTROY` the session.
+- **Cancellation**: `JOB_CANCEL` sends SIGINT to the child processes of bash. `INTERRUPT` sends SIGINT to the whole session process group.
+- **Output memory**: each command keeps about 16 MiB of scrollback; the oldest lines are dropped beyond that. Job output stays in RAM until cleanup.
+- **Job persistence**: jobs are lost when the daemon restarts.
+- **Concurrency**: at most 10 concurrent client connections.
+- **Fixed geometry**: sessions start at 120x40 and no protocol command resizes them yet.
 
 ## Security
 

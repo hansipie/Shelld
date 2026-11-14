@@ -311,7 +311,10 @@ EXEC_ASYNC <session_name> <command>
 
 **Parameters**:
 - `session_name`: Name of the PTY session (must exist)
-- `command`: Shell command to execute (can be complex with pipes, redirects, etc.)
+- `command`: Shell command to execute (can be complex with pipes, redirects, etc.).
+  It is passed to bash exactly as written, so do **not** wrap it in quotes:
+  `EXEC_ASYNC s 'sleep 3 && echo Done'` makes bash look for a program named
+  `sleep 3 && echo Done` and the job ends `FAILED` with `exit_code=127`.
 
 **Returns**:
 ```
@@ -324,6 +327,8 @@ ERROR: <error_message>
 
 **Behavior**:
 - Command is immediately sent to the PTY
+- Jobs of one session share a single bash and run one after another; use one
+  session per job to run them in parallel
 - Job ID is generated atomically (thread-safe counter)
 - Default timeout: 10 minutes (600,000 ms)
 - Client can disconnect immediately after receiving job ID
@@ -800,7 +805,7 @@ Once finished, the rendered text is kept in RAM until cleanup. For large outputs
 EXEC_ASYNC mysession cat huge_file.bin
 
 # Good: Redirect to file, only status in memory
-EXEC_ASYNC mysession "process_data.sh > /tmp/output.log 2>&1"
+EXEC_ASYNC mysession process_data.sh > /tmp/output.log 2>&1
 # Then retrieve file separately via synchronous EXEC
 ```
 
@@ -851,10 +856,15 @@ echo "CREATE test_session" | nc -U /tmp/shelld.sock
 echo "EXEC_ASYNC build_session npm run build" | nc -U /tmp/shelld.sock
 echo "EXEC_ASYNC test_session npm test" | nc -U /tmp/shelld.sock
 
-# Bad: Shared session (SIGINT cancels both!)
+# Bad: Shared session (npm test waits for the build, and JOB_CANCEL on one
+# job sends SIGINT to whatever bash is currently running in that session)
 echo "EXEC_ASYNC shared npm run build" | nc -U /tmp/shelld.sock
 echo "EXEC_ASYNC shared npm test" | nc -U /tmp/shelld.sock
 ```
+
+Jobs of one session share a single bash, so they run one after another.
+[examples/parallel_jobs.sh](../examples/parallel_jobs.sh) creates one session
+per job to run them in parallel.
 
 ### 6. Idempotency
 
@@ -899,10 +909,10 @@ last line means the command is waiting for input.
 **Solutions**:
 ```bash
 # 1. Use non-interactive flags
-EXEC_ASYNC mysession "apt-get install -y package"  # -y = non-interactive
+EXEC_ASYNC mysession apt-get install -y package  # -y = non-interactive
 
 # 2. Avoid pagers
-EXEC_ASYNC mysession "git --no-pager log"          # or PAGER=cat
+EXEC_ASYNC mysession git --no-pager log          # or PAGER=cat
 
 # 3. Cancel and cleanup
 echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
@@ -934,10 +944,10 @@ $ echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
 echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
 
 # 2. Force flush in command
-EXEC_ASYNC mysession "python -u script.py"  # -u = unbuffered
+EXEC_ASYNC mysession python -u script.py  # -u = unbuffered
 
 # 3. Use tee for large outputs
-EXEC_ASYNC mysession "build.sh 2>&1 | tee /tmp/build.log"
+EXEC_ASYNC mysession build.sh 2>&1 | tee /tmp/build.log
 ```
 
 ---
@@ -956,13 +966,13 @@ Currently, timeout is hardcoded to 10 minutes. For longer jobs, use a workaround
 
 ```bash
 # Run job detached with nohup
-EXEC_ASYNC mysession "nohup long_task.sh > /tmp/long_task.log 2>&1 &"
+EXEC_ASYNC mysession nohup long_task.sh > /tmp/long_task.log 2>&1 &
 
 # Monitor via log file
-EXEC mysession "tail -n 20 /tmp/long_task.log"
+EXEC mysession tail -n 20 /tmp/long_task.log
 
 # Check if still running
-EXEC mysession "pgrep -f long_task.sh"
+EXEC mysession pgrep -f long_task.sh
 ```
 
 **Future enhancement**: Add timeout parameter to EXEC_ASYNC.
@@ -971,9 +981,12 @@ EXEC mysession "pgrep -f long_task.sh"
 
 ### Problem: SIGINT cancels wrong job
 
-**Symptoms**: Cancelled job 1, but job 2 also stopped.
+**Symptoms**: Cancelled job 2, but job 1 was the one stopped.
 
-**Cause**: `JOB_CANCEL` sends SIGINT to the entire session (bash process group).
+**Cause**: `JOB_CANCEL` sends SIGINT to the child processes of the session's
+bash, that is, to whatever command is running right now. Jobs of one session
+run one after another: while job 1 runs, job 2 is already `RUNNING` but still
+waiting its turn, so cancelling job 2 interrupts job 1.
 
 **Solution**:
 
