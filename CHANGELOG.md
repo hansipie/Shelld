@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `format-check`, and a `.githooks/pre-commit` hook that rejects unformatted
   staged C++ files (`git config core.hooksPath .githooks`).
 
+### Removed
+
+- The legacy popen-based `Session` class (`src/Session.hpp`/`.cpp`). It was
+  not compiled or referenced since the move to `PTYSession`.
+
 ### Changed
 
 - All C++ sources reformatted with clang-format (style only, no behavior

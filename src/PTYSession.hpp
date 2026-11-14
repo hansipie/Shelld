@@ -4,7 +4,6 @@
 #include <optional>
 #include <mutex>
 #include <map>
-#include <deque>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
