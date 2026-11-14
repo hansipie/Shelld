@@ -1,239 +1,144 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-## Project Overview
-
-Shelld is a persistent shell daemon project in C++. The daemon maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
-
-## Target Architecture
-
-```
-┌─────────────┐     ┌──────────────────┐     ┌─────────────┐
-│   Client    │────▶│  Daemon (Shell)  │────▶│   PTY/Bash  │
-│  (CLI/API)  │◀────│   - Queue cmds   │◀────│             │
-└─────────────┘     │   - Gestion I/O  │     └─────────────┘
-                    └──────────────────┘
-```
-
-## Tech Stack
-
-- **C++17**: Modern C++ standard
-- **std::thread / std::mutex**: Concurrency primitives
-- **std::shared_ptr**: Shared ownership (equivalent to Rust's Arc)
-- **Unix sockets**: Local IPC via sys/socket.h
-- **PTY (Pseudo-Terminal)**: Full interactive program support via posix_openpt/fork/exec
-
-## Key Design Decisions
-
-- Unix socket for local communication (fast, secure via FS permissions)
-- PTY-based sessions for interactive programs (vim, less, htop) and full shell behavior
-- Asynchronous reader thread per session for non-blocking output capture
-- Multiple independent sessions in parallel with thread-safe management
-- Session state persistence (env vars, working directory) tracked by parsing command output
-- Unique markers for command output delimitation and reliable working directory updates
-- ANSI code stripping for clean output processing
-
-## Reference Projects
-
-- **shpool** (Rust): Closest implementation, session persistence via Unix socket
-- **shellmgr** (Go): REST API multi-shell manager (has race conditions, no PTY)
+Shelld is a persistent shell daemon in C++17. It maintains bash sessions via PTY across client connections, accessible through a Unix socket protocol.
 
 ## Build Commands
 
+Requires **libghostty-vt ≥ 1.0** (terminal emulation, linked statically).
+Build it once from the release tarball (needs Zig 0.17.x exactly):
+
 ```bash
-# With CMake (recommended)
+curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz
+tar xzf libghostty-vt-1.0.1.tar.gz && cd libghostty-vt-1.0.1
+zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
+```
+
+```bash
+# CMake (recommended). Note: a stale in-source CMakeCache.txt in src/ hijacks
+# `cmake ..` from src/build, so pass -S/-B explicitly.
 cd src
-mkdir -p build && cd build
-cmake ..
-make
+PKG_CONFIG_PATH=$HOME/.local/lib/pkgconfig cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 
-# Or direct compilation
+# Direct compilation
 cd src
-g++ -std=c++17 -Wall -Wextra -Wpedantic -o shelld \
-    main.cpp Daemon.cpp PTYSession.cpp UnixSocket.cpp -pthread
+g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DGHOSTTY_STATIC -I$HOME/.local/include \
+    -o shelld main.cpp Daemon.cpp PTYSession.cpp UnixSocket.cpp VirtualTerminal.cpp \
+    $HOME/.local/lib/libghostty-vt.a -pthread
 
-# Run daemon
-./build/shelld          # if built with CMake
-./shelld                # if built directly
-
-# Custom socket path
-./shelld /tmp/custom.sock
+# Run daemon (default socket: /tmp/shelld.sock)
+./build/shelld [/tmp/custom.sock]
 ```
 
 ## Testing
 
-### Synchronous Commands
+**The daemon must be running before executing tests.**
 
 ```bash
-# Create a session
+# Start daemon first
+./build/shelld &
+
+# Run full test suite
+./run_all_tests.sh
+
+# Manual testing via nc
 echo "CREATE mysession" | nc -U /tmp/shelld.sock
-
-# List sessions
-echo "LIST" | nc -U /tmp/shelld.sock
-
-# Execute command (sync, 30s timeout)
 echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
-
-# Show help
-echo "HELP" | nc -U /tmp/shelld.sock
-
-# Stop daemon
+echo "EXEC_ASYNC mysession 'sleep 10 && echo Done'" | nc -U /tmp/shelld.sock
+echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
+echo "JOB_OUTPUT mysession 1 partial" | nc -U /tmp/shelld.sock
+echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
+echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
+echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
+echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
+echo "SCREEN mysession" | nc -U /tmp/shelld.sock
+echo "LIST" | nc -U /tmp/shelld.sock
+echo "DESTROY mysession" | nc -U /tmp/shelld.sock
 echo "EXIT" | nc -U /tmp/shelld.sock
 ```
-
-### Asynchronous Commands (for long-running operations)
-
-```bash
-# Start an async job (returns job ID)
-echo "EXEC_ASYNC mysession 'sleep 10 && echo Done'" | nc -U /tmp/shelld.sock
-# Output: OK: Job 1
-
-# Check job status
-echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
-# Output: RUNNING elapsed_ms=5234
-
-# Get partial output (while job is running)
-echo "JOB_OUTPUT mysession 1 partial" | nc -U /tmp/shelld.sock
-
-# Get final output (after job completes)
-echo "JOB_OUTPUT mysession 1" | nc -U /tmp/shelld.sock
-# Output: Done
-
-# List all jobs in session
-echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
-
-# Cancel a running job
-echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
-
-# Cleanup finished job
-echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
-```
-
-## Development Notes
-
-- Prefer exceptions or std::optional over raw error codes
-- Use `std::shared_ptr` with `std::mutex` for shared state between sessions
-- Use RAII for resource management (sockets, file descriptors, PTY masters)
-- PTY reader threads use select() with timeouts for responsive shutdown
-- Command markers (`__SHELLD_START_*__`, `__SHELLD_END_*__`) ensure reliable output parsing
-- Working directory tracked via `__PWD__:$(pwd)` injection after each command
-- ANSI escape sequences stripped automatically in reader thread
-- Signal handling: SIGPIPE ignored to prevent daemon crashes on client disconnection
-- SIGCHLD handler reaps zombie processes from terminated sessions
 
 ## Project Structure
 
 ```
 src/
 ├── CMakeLists.txt       # Build configuration
-├── main.cpp             # Entry point with signal handlers
-├── Daemon.hpp/cpp       # Main daemon class (connection handling, session management)
-├── PTYSession.hpp/cpp   # PTY-based shell session (command execution, reader thread)
-├── UnixSocket.hpp/cpp   # Unix socket wrapper (RAII)
-└── Session.hpp/cpp      # Legacy popen-based session (deprecated, not used)
+├── main.cpp             # Entry point, signal handlers (SIGPIPE, SIGCHLD)
+├── Daemon.hpp/cpp       # Unix socket listener, session map, command dispatch
+├── PTYSession.hpp/cpp   # PTY shell session, job tracking, reader thread
+├── VirtualTerminal.hpp/cpp # RAII wrapper around a libghostty-vt terminal
+├── UnixSocket.hpp/cpp   # Unix socket RAII wrapper
+└── Session.hpp/cpp      # Dead code (legacy popen-based session, unused)
 ```
 
-## Architecture Details
+## Architecture
 
-### PTYSession Class
-- **Purpose**: Manages a persistent bash shell process via pseudo-terminal
-- **Key Components**:
-  - PTY master/slave pair created via `posix_openpt`
-  - Forked bash process (`--norc --noprofile`) attached to PTY slave
-  - **Reader thread**: Continuously consumes PTY output into ring buffer (max 1000 entries)
-  - **Job monitor thread**: Checks async job completion every 500ms
-  - Command execution uses unique markers for output delimitation
-  - Job tracking via `std::unordered_map<uint64_t, Job>`
-- **Thread Safety**:
-  - All public methods are thread-safe via `state_mutex_` and `output_mutex_`
-  - Job operations protected by `jobs_mutex_`
-  - Atomic counters for command and job IDs
-- **Lifecycle**: Created on-demand, destroyed when session is destroyed or bash exits
-- **API**:
-  - **Synchronous**: `execute()` - blocks until completion (30s timeout)
-  - **Asynchronous**: `start_job()`, `get_job_state()`, `get_job_info()`, `get_job_output()`, `cancel_job()`, `list_jobs()`, `cleanup_job()`
+### Key Design Decisions
+- Unix socket IPC (fast, secure via filesystem permissions)
+- PTY-based sessions for full shell behavior (interactive programs, job control)
+- One reader thread per session feeds PTY output to libghostty-vt terminals (see below)
+- One job monitor thread per session checks async job completion every 500ms
+- `std::shared_ptr<PTYSession>` + mutex for safe concurrent session access
+- Max 10 concurrent client connections (one thread each)
 
-### Daemon Class
-- **Purpose**: Manages Unix socket listener and session collection
-- **Concurrency Model**:
-  - One thread per client connection (max 10 concurrent handlers)
-  - Session map protected by `sessions_mutex_`
-  - Uses `std::shared_ptr<PTYSession>` for safe concurrent access
-- **Commands**:
-  - **Session Management**: CREATE, LIST, DESTROY, HELP, EXIT
-  - **Synchronous Execution**: EXEC (30s timeout)
-  - **Asynchronous Execution**: EXEC_ASYNC, JOB_STATUS, JOB_OUTPUT, JOB_LIST, JOB_CANCEL, JOB_CLEANUP
-  - **Other**: INTERRUPT, SETENV
+### Terminal Emulation (libghostty-vt)
+- **Session terminal** (`screen_`, 120x40, 2 MiB scrollback): receives every byte.
+  Backs `SCREEN`, answers terminal queries (CPR, DA...) through the `WRITE_PTY`
+  callback, tracks cwd (OSC 7) and exit codes (OSC 133;D).
+- **Capture terminal** (one per command, 16 MiB scrollback): receives only the
+  bytes between the command's start and end markers. Its rendered plain text
+  (soft wraps joined) is the command output, so `\r` progress bars, colors,
+  line erases and cursor moves come out as a real terminal would show them.
+  Freed as soon as the command ends.
+- Reader uses `ghostty_terminal_vt_write_until(OSC_END)` so markers are applied
+  at their exact position in the stream.
 
-### Command Execution Flow (Synchronous)
-1. Client sends `EXEC <session> <command>` via Unix socket
-2. Daemon retrieves session from map (thread-safe)
-3. PTYSession writes command with markers to PTY master
-4. Reader thread continuously reads output into ring buffer
-5. Execute method waits for end marker (30s timeout)
-6. Output extracted between markers, cleaned, and returned
-7. Working directory updated from `__PWD__:` marker
+### Command Wrapping
+- Sent as: `printf '<OSC 6973;S;id><OSC 133;C>'; {\n<cmd>\n}; __shelld_end <id>\n`
+- `__shelld_end` (defined at session start) emits `OSC 133;D;$?`, `OSC 7` with the
+  percent-encoded `$PWD`, then `OSC 6973;E;id`
+- Private OSC 6973 markers are received through the unknown-sequence callback
+- `{ ...; }` grouping makes bash read the whole command before running it, so a
+  program reading stdin cannot swallow the end marker line
+- Marker IDs come from one per-session counter shared by EXEC and jobs
+- PTY echo disabled via `tcsetattr`; bash launched `--norc --noprofile --noediting`
+  (no readline echo), empty `PS1`/`PS2`, `TERM=xterm-256color`
 
-### Async Job Execution Flow
-1. Client sends `EXEC_ASYNC <session> <command>` via Unix socket
-2. Daemon creates a Job object with unique ID and markers
-3. Command sent to PTY, job registered in tracking map
-4. Client receives job ID immediately (non-blocking)
-5. Job monitor thread checks for completion every 500ms
-6. Client polls with `JOB_STATUS` to check progress
-7. Client retrieves output with `JOB_OUTPUT` (partial or final)
-8. Completed jobs auto-cleanup after 1 hour
+### Thread Safety
+- `state_mutex_` + `output_mutex_` protect PTYSession public methods
+- `jobs_mutex_` protects job map (`std::unordered_map<uint64_t, Job>`)
+- Atomic counters for command and job IDs
+- `sessions_mutex_` protects Daemon session map
 
-**Job States**: RUNNING, COMPLETED, FAILED, TIMEOUT, CANCELLED
+### Security
+- Session names validated: `[A-Za-z0-9_-]{1,64}`
+- Shell commands escaped in single quotes: `'cmd'` → `'\''cmd'\''`
+- Env var keys validated: `^[A-Za-z_][A-Za-z0-9_]*$`
 
-**Key Features**:
-- Multiple concurrent jobs per session supported
-- Configurable timeout (default: 10 minutes)
-- Pseudo-streaming via partial output polling
-- Thread-safe job tracking with `jobs_mutex_`
-- SIGINT support for cancellation
+### Job States
+`RUNNING` → `COMPLETED` | `FAILED` | `TIMEOUT` | `CANCELLED`
 
-## Important Implementation Details
+`FAILED` = non-zero exit code. `JOB_STATUS` appends `exit_code=N` when known.
 
-### Output Parsing Strategy
-- Commands are wrapped with unique markers: `echo '__SHELLD_START_<id>__' && <command> && echo '__SHELLD_END_<id>__'`
-- Working directory tracked via: `echo '__PWD__:'$(pwd)` appended after each command
-- First line after start marker is skipped (echo of command itself)
-- ANSI escape sequences stripped via regex in reader thread
-- 30-second timeout for command completion
+### SCREEN
+`SCREEN <name>` returns a header `# screen=primary|alternate cols=C rows=R cursor=X,Y`
+followed by the visible rows of the session terminal (works for vim/top/less).
 
-### PTY Configuration
-- Terminal echo disabled via `tcgetattr`/`tcsetattr` to avoid duplicate output
-- Bash launched with `--norc --noprofile` for clean, predictable environment
-- Empty PS1 prompt to minimize interference with output parsing
-- Default window size: not explicitly set (inherits system default)
-
-### Error Handling
-- PTY creation failures throw `std::runtime_error` in constructor
-- Command execution returns `std::optional<std::string>` (nullopt on failure)
-- Session death detected via `kill(pid, 0)` probe
-- Reader thread stops on PTY closure or read errors
-
-### Security Considerations
-- Session names validated: `[A-Za-z0-9_-]{1,64}` only
-- Shell commands escaped in single quotes: `'cmd'` becomes `'\''cmd'\''`
-- Environment variable keys validated: `^[A-Za-z_][A-Za-z0-9_]*$`
-- No privilege separation yet (runs as user who started daemon)
+Auto-cleanup after 1 hour. Default timeout: 10 minutes.
 
 ## Known Limitations
 
-- **Synchronous EXEC**: 30-second hard timeout, blocks until completion
-- **Async jobs**: Pseudo-streaming only (polling-based, not real-time)
-- **No interactive stdin**: Cannot respond to prompts from commands
-- **Cancellation**: SIGINT sent to entire session (may affect multiple jobs)
-- **Memory**: All job output stored in RAM until completion or cleanup
-- **Working directory tracking**: Requires parsing, not foolproof
-- **Connection limits**: Max 10 concurrent client connections
-- **Authentication**: Relies solely on Unix socket filesystem permissions
-- **Job persistence**: Jobs lost on daemon restart (no disk persistence)
+- **EXEC**: 30-second hard timeout, blocks caller
+- **Async jobs**: Polling-based pseudo-streaming, not real-time
+- **No interactive stdin**: Cannot respond to prompts; programs ignoring SIGINT
+  (e.g. `less`) keep running after `JOB_CANCEL` and eat later commands as keystrokes
+- **Single-line requests**: the Daemon only reads the first line of a request,
+  so multi-line commands are truncated (and leave bash waiting for the rest)
+- **Cancellation**: SIGINT sent to bash's children
+- **Memory**: Finished job output kept in RAM until cleanup; running output bounded
+  by the capture scrollback (~16 MiB, oldest lines dropped beyond)
+- **Working directory**: `cd` via `set_working_directory` bypasses OSC 7 (cached directly)
+- **Job persistence**: Lost on daemon restart
 
 ## Language
 
-- English is the main language for this application
-- Documentation must be written in English
+English only. All code, comments, and documentation must be in English.

@@ -11,6 +11,7 @@ set(SOURCES
     Daemon.cpp
     PTYSession.cpp
     UnixSocket.cpp
+    VirtualTerminal.cpp
 )
 
 # Exécutable principal
@@ -27,6 +28,19 @@ target_compile_options(shelld PRIVATE
 # Threads requis pour std::mutex
 find_package(Threads REQUIRED)
 target_link_libraries(shelld PRIVATE Threads::Threads)
+
+# libghostty-vt (terminal emulation), linked statically so the binary has no
+# runtime dependency. Found through pkg-config; if it lives in ~/.local, run:
+#   PKG_CONFIG_PATH=$HOME/.local/lib/pkgconfig cmake ..
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GHOSTTY_VT REQUIRED libghostty-vt-static>=1.0)
+# The .pc lists the archive as a raw linker flag, which CMake would place
+# before our objects; reference the archive explicitly instead.
+find_library(GHOSTTY_VT_ARCHIVE NAMES libghostty-vt.a
+             HINTS ${GHOSTTY_VT_LIBDIR} REQUIRED NO_DEFAULT_PATH)
+target_include_directories(shelld PRIVATE ${GHOSTTY_VT_INCLUDE_DIRS})
+target_compile_options(shelld PRIVATE ${GHOSTTY_VT_CFLAGS_OTHER})
+target_link_libraries(shelld PRIVATE ${GHOSTTY_VT_ARCHIVE})
 
 # Installation
 install(TARGETS shelld RUNTIME DESTINATION bin)
