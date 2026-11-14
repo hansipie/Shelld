@@ -96,8 +96,10 @@ namespace shelld
         const std::string &working_directory() const;
 
         /// Executes a command in this session
-        /// Returns std::optional with output, or std::nullopt on failure
-        std::optional<std::string> execute(const std::string &command);
+        /// Returns std::optional with output, or std::nullopt on failure.
+        /// On failure, @p error (if given) receives a human-readable reason.
+        std::optional<std::string> execute(const std::string &command,
+                                           std::string *error = nullptr);
 
         /// Sets the working directory
         bool set_working_directory(const std::string &path);
