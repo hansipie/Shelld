@@ -11,6 +11,14 @@
 # 2. Poll for partial output
 # 3. Display updates in real-time
 # 4. Retrieve final output when done
+#
+# JOB_OUTPUT partial returns the whole output rendered so far (Shelld 2.0
+# renders it with a terminal emulator), so the script compares full snapshots
+# and reprints when they change. On a terminal the screen is cleared before
+# each reprint; when the output is redirected (CI, log file) it is not.
+#
+# Exit code: 0 on success, the job's own exit code when it fails (1 if
+# unknown), 124 on timeout, 130 when cancelled.
 
 set -euo pipefail
 
@@ -50,12 +58,18 @@ send_cmd() {
     echo "$1" | nc -U "$SOCKET" 2>/dev/null
 }
 
+# Clear the screen only when writing to a terminal
+is_tty=false
+if [ -t 1 ]; then
+    is_tty=true
+fi
+
 # Start async job
 echo -e "${BLUE}Starting job...${NC}"
-response=$(send_cmd "EXEC_ASYNC $SESSION $COMMAND")
+response=$(send_cmd "EXEC_ASYNC $SESSION $COMMAND" || true)
 
 # Extract job ID
-job_id=$(echo "$response" | grep -oP 'Job \K\d+')
+job_id=$(echo "$response" | grep -oP 'Job \K\d+' || true)
 
 if [ -z "$job_id" ]; then
     echo -e "${RED}Failed to start job:${NC}"
@@ -63,42 +77,52 @@ if [ -z "$job_id" ]; then
     exit 1
 fi
 
+# Remove the job from the daemon if the script is interrupted
+finished=false
+cleanup() {
+    if [ "$finished" = false ]; then
+        send_cmd "JOB_CANCEL $SESSION $job_id" > /dev/null || true
+        send_cmd "JOB_CLEANUP $SESSION $job_id" > /dev/null || true
+    fi
+}
+trap cleanup EXIT
+
 echo -e "${GREEN}✓ Job $job_id started${NC}"
-echo -e "${BLUE}Command: $COMMAND${NC}"
+printf "${BLUE}Command: %s${NC}\n" "$COMMAND"
 echo -e "${YELLOW}Streaming output (polling every ${POLL_INTERVAL}s)...${NC}"
 echo "========================================"
 
 # Track last output to detect changes
-last_output=""
 last_output_hash=""
 
 # Streaming loop
 while true; do
-    # Get partial output
-    current_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id partial")
+    # Get partial output (full snapshot of what the job displayed so far)
+    current_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id partial" || true)
 
     # Calculate hash to detect changes
     current_hash=$(echo "$current_output" | md5sum | cut -d' ' -f1)
 
     # Print only if output changed
     if [ "$current_hash" != "$last_output_hash" ]; then
-        # Clear screen and reprint (alternative: just print new lines)
-        clear
+        if [ "$is_tty" = true ]; then
+            clear
+        fi
         echo -e "${YELLOW}Job $job_id - Streaming output (polling every ${POLL_INTERVAL}s)${NC}"
         echo "========================================"
         echo "$current_output"
         echo "========================================"
 
-        last_output="$current_output"
         last_output_hash="$current_hash"
     fi
 
-    # Check job status
-    status=$(send_cmd "JOB_STATUS $SESSION $job_id")
+    # Check job status: "<STATE> elapsed_ms=<n> [exit_code=<n>]"
+    status=$(send_cmd "JOB_STATUS $SESSION $job_id" || true)
 
-    # Extract state and elapsed time
+    # Extract state, elapsed time and exit code
     state=$(echo "$status" | cut -d' ' -f1)
-    elapsed=$(echo "$status" | grep -oP 'elapsed_ms=\K\d+')
+    elapsed=$(echo "$status" | grep -oP 'elapsed_ms=\K\d+' || echo 0)
+    job_rc=$(echo "$status" | grep -oP 'exit_code=\K-?\d+' || true)
 
     # Show status line
     elapsed_sec=$((elapsed / 1000))
@@ -107,7 +131,11 @@ while true; do
     # Check if finished
     if [[ ! $status =~ ^RUNNING ]]; then
         echo ""
-        echo -e "${GREEN}Job finished: $status${NC}"
+        if [ "$state" = COMPLETED ]; then
+            echo -e "${GREEN}Job finished: $status${NC}"
+        else
+            echo -e "${RED}Job finished: $status${NC}"
+        fi
         break
     fi
 
@@ -117,7 +145,7 @@ done
 # Get final output
 echo ""
 echo -e "${BLUE}Retrieving final output...${NC}"
-final_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id")
+final_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id" || true)
 
 echo "========================================"
 echo "$final_output"
@@ -129,6 +157,14 @@ case "$state" in
         echo -e "${GREEN}✓ Job completed successfully in ${elapsed_sec}s${NC}"
         exit_code=0
         ;;
+    FAILED)
+        echo -e "${RED}✗ Job failed with exit code ${job_rc:-?} after ${elapsed_sec}s${NC}"
+        exit_code=${job_rc:-1}
+        # Shell exit codes are 0-255; fall back to 1 for anything else
+        if [ "$exit_code" -le 0 ] || [ "$exit_code" -gt 255 ]; then
+            exit_code=1
+        fi
+        ;;
     TIMEOUT)
         echo -e "${RED}✗ Job timed out after ${elapsed_sec}s${NC}"
         exit_code=124
@@ -138,13 +174,14 @@ case "$state" in
         exit_code=130
         ;;
     *)
-        echo -e "${RED}✗ Job failed: $state${NC}"
+        echo -e "${RED}✗ Unexpected job status: $status${NC}"
         exit_code=1
         ;;
 esac
 
 # Cleanup
 echo -e "${BLUE}Cleaning up job $job_id...${NC}"
-send_cmd "JOB_CLEANUP $SESSION $job_id" > /dev/null
+send_cmd "JOB_CLEANUP $SESSION $job_id" > /dev/null || true
+finished=true
 
-exit $exit_code
+exit "$exit_code"
