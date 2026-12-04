@@ -58,7 +58,7 @@ libghostty-vt is the terminal emulation core of the
 |----------|-------|
 | Language | Zig, with a C API (`#include <ghostty/vt.h>`) |
 | License | MIT |
-| Version used | 1.0.1 |
+| Version used | 1.0.2 |
 | ABI | Stable across 1.x (additive changes only) |
 | Runtime dependencies | libc only |
 | Build requirement | Zig 0.17.x exactly |
@@ -313,8 +313,8 @@ dependency on it.
 
 ```bash
 # 1. Build libghostty-vt (needs Zig 0.17.x exactly)
-curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz
-tar xzf libghostty-vt-1.0.1.tar.gz && cd libghostty-vt-1.0.1
+curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz
+tar xzf libghostty-vt-1.0.2.tar.gz && cd libghostty-vt-1.0.2
 zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
 
 # 2. Build shelld

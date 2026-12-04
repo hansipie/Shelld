@@ -70,8 +70,8 @@ Shelld needs [libghostty-vt](https://lib.ghostty.org/vt/) (version 1.0 or later)
 Use the release tarball, not the GitHub archive (the archive lacks a file the library build needs):
 
 ```bash
-curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz
-tar xzf libghostty-vt-1.0.1.tar.gz && cd libghostty-vt-1.0.1
+curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz
+tar xzf libghostty-vt-1.0.2.tar.gz && cd libghostty-vt-1.0.2
 zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
 ```
 
@@ -93,7 +93,7 @@ Pass `-S` and `-B` explicitly: a stale in-source `src/CMakeCache.txt` makes a pl
 
 ```bash
 ./build/shelld
-# Starting shelld 2.0.0 (libghostty-vt 1.0.1) (PTY mode) on /tmp/shelld.sock
+# Starting shelld 2.0.0 (libghostty-vt 1.0.2) (PTY mode) on /tmp/shelld.sock
 # Daemon listening...
 
 ./build/shelld /tmp/custom.sock   # custom socket path
@@ -103,7 +103,7 @@ Check the installed version:
 
 ```bash
 ./build/shelld --version
-# shelld 2.0.0 (libghostty-vt 1.0.1)
+# shelld 2.0.0 (libghostty-vt 1.0.2)
 ```
 
 `-V` works too.
