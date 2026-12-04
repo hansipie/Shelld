@@ -8,8 +8,8 @@ Requires **libghostty-vt ≥ 1.0** (terminal emulation, linked statically).
 Build it once from the release tarball (needs Zig 0.17.x exactly):
 
 ```bash
-curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz
-tar xzf libghostty-vt-1.0.1.tar.gz && cd libghostty-vt-1.0.1
+curl -LO https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz
+tar xzf libghostty-vt-1.0.2.tar.gz && cd libghostty-vt-1.0.2
 zig build -Doptimize=ReleaseFast --prefix "$HOME/.local"
 ```
 
@@ -28,7 +28,7 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DGHOSTTY_STATIC -I$HOME/.local/
     VirtualTerminal.cpp $HOME/.local/lib/libghostty-vt.a -pthread
 
 # Print version
-./build/shelld --version   # shelld 2.0.0 (libghostty-vt 1.0.1)
+./build/shelld --version   # shelld 2.0.0 (libghostty-vt 1.0.2)
 
 # Run daemon (default socket: /tmp/shelld.sock)
 ./build/shelld [/tmp/custom.sock]
