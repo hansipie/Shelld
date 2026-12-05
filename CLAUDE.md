@@ -32,6 +32,10 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -DGHOSTTY_STATIC -I$HOME/.local/
 
 # Run daemon (default socket: /tmp/shelld.sock)
 ./build/shelld [/tmp/custom.sock]
+
+# Command-line client (built by CMake as build/shelld-cli)
+./build/shelld-cli help
+./build/shelld-cli shell mysession   # interactive prompt
 ```
 
 ## Formatting
@@ -90,6 +94,7 @@ src/
 ├── PTYSession.hpp/cpp   # PTY shell session, job tracking, reader thread
 ├── VirtualTerminal.hpp/cpp # RAII wrapper around a libghostty-vt terminal
 ├── Version.hpp.in       # Version header template (from project(VERSION) in CMake)
+├── shelld-cli.cpp       # Command-line client wrapping the text protocol (no libghostty)
 └── UnixSocket.hpp/cpp   # Unix socket RAII wrapper
 ```
 
