@@ -4,6 +4,7 @@ cmake-build-*/
 
 # Compiled executables
 shelld
+shelld-cli
 *.exe
 *.out
 

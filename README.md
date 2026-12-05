@@ -108,6 +108,31 @@ Check the installed version:
 
 `-V` works too.
 
+### Using the `shelld-cli` client (recommended)
+
+`shelld-cli` is built alongside the daemon (`build/shelld-cli`) and wraps the
+raw protocol in short commands, so no netcat is needed:
+
+```bash
+shelld-cli new dev                        # create a session
+shelld-cli run dev 'cd /tmp && ls | head' # run a command (30s max)
+shelld-cli run dev pwd                    # → /tmp (state is kept)
+shelld-cli stream dev 'make -j8'          # long command: output streamed live
+shelld-cli bg dev 'sleep 60; echo done'   # background job, prints its ID
+shelld-cli jobs dev                       # list jobs
+shelld-cli follow dev 2                   # stream a job's output until it ends
+shelld-cli cancel dev 2                   # cancel a job
+shelld-cli shell dev                      # interactive prompt (type :help)
+shelld-cli ls / rm dev / stop             # list sessions, destroy one, stop daemon
+```
+
+Run `shelld-cli help` for every command. The socket is taken from `-s PATH`,
+then `$SHELLD_SOCKET`, then `/tmp/shelld.sock`. Quote commands that contain
+pipes, `;`, `&&` or redirections. `stream` and `follow` exit with a non-zero
+status when the job fails, times out or is cancelled, and every command does on
+daemon errors (e.g. EXEC timeout). `run` cannot report the command's own exit
+code: EXEC returns only its output.
+
 ### Talking to the socket
 
 The protocol is plain text over the Unix socket: **one command per connection,

@@ -18,6 +18,11 @@ make
 
 The daemon is now running and listening on `/tmp/shelld.sock`.
 
+> **Tip:** the build also produces `shelld-cli`, a friendlier client.
+> `./shelld-cli shell mysession` opens an interactive prompt in a session, and
+> `./shelld-cli help` lists the short commands (`run`, `stream`, `bg`, `jobs`...).
+> The steps below use the raw protocol with `nc` to show what happens underneath.
+
 ---
 
 ## Step 2: Create Your First Session

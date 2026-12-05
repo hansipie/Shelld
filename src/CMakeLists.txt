@@ -46,8 +46,12 @@ target_include_directories(shelld PRIVATE ${GHOSTTY_VT_INCLUDE_DIRS})
 target_compile_options(shelld PRIVATE ${GHOSTTY_VT_CFLAGS_OTHER})
 target_link_libraries(shelld PRIVATE ${GHOSTTY_VT_ARCHIVE})
 
+# Command-line client (plain socket client, no libghostty-vt)
+add_executable(shelld-cli shelld-cli.cpp)
+target_compile_options(shelld-cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
 # Installation
-install(TARGETS shelld RUNTIME DESTINATION bin)
+install(TARGETS shelld shelld-cli RUNTIME DESTINATION bin)
 
 # Code formatting with clang-format (style in ../.clang-format), run through
 # uvx so every contributor uses the same pinned version:
