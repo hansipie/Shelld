@@ -196,11 +196,18 @@ src/
 
 `FAILED` = non-zero exit code. `JOB_STATUS` appends `exit_code=N` when known.
 
+### Session States
+`ALIVE` → `DESYNC` (lost markers, see Command Queue) | `DEAD` (shell exited)
+
+`LIST` prints `  - <name> <STATE>`. DESYNC and DEAD are final (no respawn): commands
+are refused, jobs and screen are kept until `DESTROY`, and `CREATE` on that name
+fails with an error asking for `DESTROY` first.
+
 ### SCREEN
 `SCREEN <name>` returns a header `# screen=primary|alternate cols=C rows=R cursor=X,Y`
 followed by the visible rows of the session terminal (works for vim/top/less).
 
-Auto-cleanup after 1 hour. Default timeout: 10 minutes.
+Jobs of an ALIVE session are auto-cleaned after 1 hour. Default timeout: 10 minutes.
 
 ## Known Limitations
 

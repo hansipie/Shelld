@@ -37,6 +37,17 @@ namespace shelld
         CANCELLED
     };
 
+    /// Session state, as shown to clients
+    enum class SessionState
+    {
+        ALIVE,  // Accepts commands
+        DESYNC, // The shell no longer answers our markers: accepts no more commands
+        DEAD    // The shell exited: jobs and screen are kept until DESTROY
+    };
+
+    /// Protocol name of a session state
+    const char *session_state_name(SessionState state);
+
     /// Job structure for tracking async command execution
     struct Job
     {
@@ -119,8 +130,13 @@ namespace shelld
         /// background jobs are left alone).
         bool interrupt();
 
-        /// Returns true if the session is still active
+        /// Returns true if the shell process still exists
         bool is_alive() const;
+
+        /// Returns the state of the session. If the shell just exited, waits until
+        /// its last output is read and its jobs are finalized. DESYNC and DEAD are final: the shell
+        /// is never respawned, since its cwd, environment and functions are lost.
+        SessionState state();
 
         /// Returns what the session's terminal currently displays (viewport only)
         ScreenSnapshot screen_snapshot();
@@ -208,7 +224,9 @@ namespace shelld
 
         /// Queues a command (its capture, if any, must already be registered) and
         /// dispatches it right away when the shell is idle. Caller holds no lock.
-        void enqueue_command(uint64_t marker_id, const std::string &command);
+        /// @return why the session cannot run it (its capture, if any, then fails),
+        ///         or an empty string
+        std::string enqueue_command(uint64_t marker_id, const std::string &command);
 
         /// Sends the next queued command if the shell is idle. Caller holds no lock.
         void dispatch_next();
@@ -241,6 +259,18 @@ namespace shelld
         /// Error returned to clients once the session is out of sync. Caller
         /// holds output_mutex_.
         std::string desync_error() const;
+
+        /// Why the session accepts no command, or an empty string if it is ALIVE.
+        /// Waits like state(). Caller holds no lock.
+        std::string unavailable_error();
+
+        /// Waits for on_shell_exit() if the shell process is gone.
+        /// @p lock holds output_mutex_; caller must not hold jobs_mutex_.
+        void wait_exit_handled(std::unique_lock<std::mutex> &lock);
+
+        /// State and error as of now, without waiting. Caller holds output_mutex_.
+        SessionState current_state() const;
+        std::string current_error() const;
 
         /// Goes out of sync if the resync probe did not come back in time, or if
         /// the shell process was replaced by `exec`. Caller holds output_mutex_.
@@ -299,6 +329,7 @@ namespace shelld
         std::chrono::steady_clock::time_point next_escalation_;
         uint64_t probe_marker_{0}; // Resync probe in the shell (0 = none)
         std::chrono::steady_clock::time_point probe_deadline_;
+        bool exit_handled_{false};    // on_shell_exit() has finalized every command and job
         std::string desync_reason_;   // Non-empty once the session is out of sync
         std::string shell_exe_;       // Resolved path of the shell binary (set once)
         bool shell_confirmed_{false}; // The shell process was seen running shell_exe_

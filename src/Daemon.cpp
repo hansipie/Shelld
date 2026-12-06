@@ -566,19 +566,19 @@ namespace shelld
             }
             else
             {
-                auto session = create_session(name);
-                response = session ? "OK: Session created\n"
-                                   : "ERROR: Session exists or creation failed\n";
+                std::string error;
+                auto session = create_session(name, error);
+                response = session ? "OK: Session created\n" : "ERROR: " + error + "\n";
             }
         }
         else if (action == "LIST")
         {
             std::fprintf(stderr, "[DEBUG] LIST command received\n");
-            auto names = list_sessions();
             response = "Sessions:\n";
-            for (const auto &name : names)
+            for (const auto &session : list_sessions())
             {
-                response += "  - " + name + "\n";
+                response +=
+                    "  - " + session->name() + " " + session_state_name(session->state()) + "\n";
             }
         }
         else if (action == "EXEC")
@@ -910,7 +910,8 @@ namespace shelld
             response =
                 "Available commands:\n"
                 "  CREATE <name>              - Create a new PTY session\n"
-                "  LIST                       - List all active sessions\n"
+                "  LIST                       - List sessions with their state "
+                "(ALIVE/DESYNC/DEAD)\n"
                 "  EXEC <name> <cmd>          - Execute command in session (sync, 30s timeout)\n"
                 "                               reply: OK exit_code=<N|?> bytes=<B>, then the "
                 "output\n"
@@ -947,18 +948,29 @@ namespace shelld
         return response;
     }
 
-    std::shared_ptr<PTYSession> Daemon::create_session(const std::string &name)
+    std::shared_ptr<PTYSession> Daemon::create_session(const std::string &name, std::string &error)
     {
         // Validate session name
         if (!validate_session_name(name))
         {
+            error = "Invalid session name";
             return nullptr;
         }
 
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        std::unique_lock<std::mutex> lock(sessions_mutex_);
 
-        if (sessions_.count(name) > 0)
+        auto it = sessions_.find(name);
+        if (it != sessions_.end())
         {
+            // state() may wait for the shell's exit to be handled: do not block
+            // the other sessions meanwhile
+            auto existing = it->second;
+            lock.unlock();
+            SessionState state = existing->state();
+            error = state == SessionState::ALIVE
+                        ? "Session already exists"
+                        : std::string("Session name is held by a ") + session_state_name(state) +
+                              " session (kept for diagnosis); DESTROY it first";
             return nullptr;
         }
 
@@ -971,6 +983,7 @@ namespace shelld
         catch (const std::exception &e)
         {
             std::cerr << "Failed to create session '" << name << "': " << e.what() << std::endl;
+            error = "Session creation failed: " + std::string(e.what());
             return nullptr;
         }
     }
@@ -993,17 +1006,17 @@ namespace shelld
         return sessions_.erase(name) > 0;
     }
 
-    std::vector<std::string> Daemon::list_sessions()
+    std::vector<std::shared_ptr<PTYSession>> Daemon::list_sessions()
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
 
-        std::vector<std::string> names;
-        names.reserve(sessions_.size());
-        for (const auto &[name, _] : sessions_)
+        std::vector<std::shared_ptr<PTYSession>> sessions;
+        sessions.reserve(sessions_.size());
+        for (const auto &[_, session] : sessions_)
         {
-            names.push_back(name);
+            sessions.push_back(session);
         }
-        return names;
+        return sessions;
     }
 
 } // namespace shelld
