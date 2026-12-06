@@ -160,6 +160,86 @@ namespace
         return 0;
     }
 
+    /// A command reply (EXEC, JOB_OUTPUT): "OK [state=S] exit_code=<N|?> bytes=<B>\n"
+    /// followed by B bytes of output. A daemon started with --legacy-replies
+    /// sends the bare output instead; it is then taken as is (legacy = true).
+    struct CommandReply
+    {
+        std::string output;
+        std::string state; // JOB_OUTPUT only
+        std::optional<int> exit_code;
+        bool legacy{false};
+    };
+
+    /// Parses a command reply. Returns nullopt for an ERROR: reply.
+    std::optional<CommandReply> parse_command_reply(const std::string &resp)
+    {
+        if (is_error(resp))
+            return std::nullopt;
+
+        CommandReply reply;
+        auto eol = resp.find('\n');
+        if (resp.rfind("OK ", 0) == 0 && eol != std::string::npos)
+        {
+            std::istringstream header(resp.substr(3, eol - 3));
+            std::optional<size_t> bytes;
+            std::string field;
+            while (header >> field)
+            {
+                auto eq = field.find('=');
+                if (eq == std::string::npos)
+                    continue;
+                std::string key = field.substr(0, eq), value = field.substr(eq + 1);
+                try
+                {
+                    if (key == "state")
+                        reply.state = value;
+                    else if (key == "exit_code" && value != "?")
+                        reply.exit_code = std::stoi(value);
+                    else if (key == "bytes")
+                        bytes = std::stoull(value);
+                }
+                catch (...)
+                {
+                    bytes.reset();
+                    break;
+                }
+            }
+            if (bytes)
+            {
+                reply.output = resp.substr(eol + 1, *bytes);
+                return reply;
+            }
+        }
+
+        reply.output = resp;
+        reply.exit_code.reset();
+        reply.state.clear();
+        reply.legacy = true;
+        return reply;
+    }
+
+    /// Print a command reply's output (errors go to stderr). Returns the
+    /// command's exit code: 0 for a legacy reply (it carries none), 1 if the
+    /// daemon could not tell it.
+    int emit_command(const std::string &resp)
+    {
+        auto reply = parse_command_reply(resp);
+        if (!reply)
+            return emit(resp);
+        std::string out = clean(reply->output);
+        if (!out.empty())
+            std::cout << out << '\n';
+        if (reply->legacy)
+            return 0;
+        if (!reply->exit_code)
+        {
+            std::cerr << "[exit code unknown]\n";
+            return 1;
+        }
+        return *reply->exit_code & 0xff;
+    }
+
     std::string join(const std::vector<std::string> &v, size_t from)
     {
         std::string out;
@@ -196,11 +276,13 @@ namespace
         return w;
     }
 
-    /// Poll a job, printing new output as it arrives. Returns 0 if COMPLETED.
+    /// Poll a job, printing new output as it arrives. Returns 0 if COMPLETED,
+    /// the job's exit code if it FAILED with a known one, else 1.
     int follow(const std::string &session, const std::string &job, double interval_s)
     {
         size_t printed = 0;
         std::string state;
+        std::optional<int> exit_code;
         for (;;)
         {
             std::string status = request("JOB_STATUS " + session + " " + job);
@@ -211,11 +293,17 @@ namespace
             }
             state = first_word(status);
 
-            std::string out = request("JOB_OUTPUT " + session + " " + job + " partial");
-            if (!is_error(out))
+            auto reply =
+                parse_command_reply(request("JOB_OUTPUT " + session + " " + job + " partial"));
+            if (reply)
             {
+                // The output reply carries the state it was rendered in, which
+                // may be more recent than JOB_STATUS's.
+                if (!reply->state.empty())
+                    state = reply->state;
+                exit_code = reply->exit_code;
                 // Output is cumulative: print only the new complete lines.
-                std::string body = clean(out, state == "RUNNING");
+                std::string body = clean(reply->output, state == "RUNNING");
                 if (body.size() > printed)
                 {
                     size_t from = printed == 0 ? 0 : printed + 1; // skip the '\n' already printed
@@ -232,8 +320,11 @@ namespace
 
         if (state != "COMPLETED")
         {
-            std::cerr << "[job " << job << " " << state << "]\n";
-            return 1;
+            std::cerr << "[job " << job << " " << state;
+            if (exit_code)
+                std::cerr << " exit_code=" << *exit_code;
+            std::cerr << "]\n";
+            return state == "FAILED" && exit_code && *exit_code != 0 ? *exit_code & 0xff : 1;
         }
         return 0;
     }
@@ -249,7 +340,8 @@ namespace
               "  shell <session>             Interactive prompt (creates the session if needed)\n"
               "\n"
               "Running commands:\n"
-              "  run <session> <cmd...>      Run a command and print its output (30s max)\n"
+              "  run <session> <cmd...>      Run a command, print its output, exit with its\n"
+              "                              exit code (30s max)\n"
               "  bg <session> <cmd...>       Start a background job, print its ID\n"
               "  stream <session> <cmd...>   Start a job and stream its output until it ends\n"
               "  env <session> <KEY> <VAL>   Set an environment variable\n"
@@ -318,8 +410,9 @@ namespace
             {
                 if (line[0] != ':')
                 {
-                    std::string resp = request("EXEC " + session + " " + line);
-                    emit(resp);
+                    int code = emit_command(request("EXEC " + session + " " + line));
+                    if (code != 0)
+                        std::cerr << "[exit " << code << "]\n";
                     continue;
                 }
                 std::istringstream iss(line);
@@ -437,7 +530,7 @@ namespace
         {
             if (!need(3))
                 return 2;
-            return emit(request("EXEC " + s + " " + join(args, 2)));
+            return emit_command(request("EXEC " + s + " " + join(args, 2)));
         }
         if (cmd == "bg" || cmd == "stream")
         {
@@ -469,8 +562,16 @@ namespace
         if (cmd == "output")
         {
             std::string st = first_word(request("JOB_STATUS " + s + " " + id));
-            return emit(
-                request("JOB_OUTPUT " + s + " " + id + (st == "RUNNING" ? " partial" : "")));
+            std::string resp =
+                request("JOB_OUTPUT " + s + " " + id + (st == "RUNNING" ? " partial" : ""));
+            auto reply = parse_command_reply(resp);
+            if (!reply)
+                return emit(resp);
+            // Printed as is: output that starts with ERROR: is not an error
+            std::string out = clean(reply->output);
+            if (!out.empty())
+                std::cout << out << '\n';
+            return 0;
         }
         if (cmd == "follow")
             return follow(s, id, 0.5);

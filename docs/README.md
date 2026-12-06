@@ -176,11 +176,11 @@ EXEC_ASYNC <session> <cmd>         → OK: Job <id>
 
 # Monitor job
 JOB_STATUS <session> <id>          → <STATE> elapsed_ms=<ms> [exit_code=<n>]
-JOB_OUTPUT <session> <id> partial  → <partial output>
+JOB_OUTPUT <session> <id> partial  → OK state=RUNNING exit_code=? bytes=<b> + output so far
 SCREEN <session>                   → # screen=... header + visible rows
 
 # When done
-JOB_OUTPUT <session> <id>          → <full output>
+JOB_OUTPUT <session> <id>          → OK state=<S> exit_code=<n> bytes=<b> + full output
 JOB_CLEANUP <session> <id>         → OK: Job removed
 ```
 

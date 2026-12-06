@@ -2,7 +2,7 @@
 
 A persistent shell daemon written in C++17. Shelld maintains shell sessions that persist across client connections, enabling command execution via API without spawning new shell processes for each command.
 
-Current version: 2.0.0
+Current version: 3.0.0
 
 ## Features
 
@@ -93,17 +93,18 @@ Pass `-S` and `-B` explicitly: a stale in-source `src/CMakeCache.txt` makes a pl
 
 ```bash
 ./build/shelld
-# Starting shelld 2.0.0 (libghostty-vt 1.0.2) (PTY mode) on /tmp/shelld.sock
+# Starting shelld 3.0.0 (libghostty-vt 1.0.2) (PTY mode) on /tmp/shelld.sock
 # Daemon listening...
 
 ./build/shelld /tmp/custom.sock   # custom socket path
+./build/shelld --legacy-replies   # EXEC/JOB_OUTPUT without the reply header (pre-3.0, deprecated)
 ```
 
 Check the installed version:
 
 ```bash
 ./build/shelld --version
-# shelld 2.0.0 (libghostty-vt 1.0.2)
+# shelld 3.0.0 (libghostty-vt 1.0.2)
 ```
 
 `-V` works too.
@@ -128,10 +129,10 @@ shelld-cli ls / rm dev / stop             # list sessions, destroy one, stop dae
 
 Run `shelld-cli help` for every command. The socket is taken from `-s PATH`,
 then `$SHELLD_SOCKET`, then `/tmp/shelld.sock`. Quote commands that contain
-pipes, `;`, `&&` or redirections. `stream` and `follow` exit with a non-zero
-status when the job fails, times out or is cancelled, and every command does on
-daemon errors (e.g. EXEC timeout). `run` cannot report the command's own exit
-code: EXEC returns only its output.
+pipes, `;`, `&&` or redirections. `run` exits with the command's own exit
+code. `stream` and `follow` exit with the job's exit code when it fails (1 if
+it times out or is cancelled), and every command exits with 1 on daemon errors
+(e.g. EXEC timeout), printed on stderr.
 
 ### Talking to the socket
 
@@ -164,8 +165,8 @@ netcat, replace `shc X` with `echo "X" | nc -U /tmp/shelld.sock`.
 
 ```bash
 shc CREATE dev                     # OK: Session created  (name: [A-Za-z0-9_-], 64 chars max)
-shc EXEC dev cd /path/to/project
-shc EXEC dev 'git status --short'
+shc EXEC dev cd /path/to/project   # OK exit_code=0 bytes=0
+shc EXEC dev 'git status --short'  # OK exit_code=0 bytes=<B>, then <B> bytes of output
 shc SETENV dev MODE debug          # the variable stays in the session
 shc EXEC dev 'echo $MODE; pwd'     # cwd and env persist from one command to the next
 shc LIST                           # Sessions: - dev
@@ -173,6 +174,10 @@ shc DESTROY dev
 ```
 
 - **`EXEC` blocks** until the command finishes, with a **30-second timeout**.
+- **Replies are framed**: a header line `OK exit_code=<N> bytes=<B>`, then
+  exactly `B` bytes of output. `exit_code=?` means the shell did not report it.
+  `ERROR: ...` only ever appears in place of the header, so a command that
+  prints `ERROR:` cannot be mistaken for a daemon error.
 - **Output goes through a terminal emulator** (libghostty-vt): `\r` progress
   bars, colors and line erases come out as a terminal would show them, without
   stray escape codes.
@@ -184,7 +189,7 @@ shc EXEC_ASYNC dev 'make -j8 2>&1'   # -> OK: Job 1
 shc JOB_STATUS dev 1                 # -> RUNNING elapsed_ms=4200
 shc JOB_OUTPUT dev 1 partial         # output produced so far, without waiting
 shc JOB_STATUS dev 1                 # -> COMPLETED elapsed_ms=51230 exit_code=0
-shc JOB_OUTPUT dev 1                 # full output, once the job has finished
+shc JOB_OUTPUT dev 1                 # -> OK state=COMPLETED exit_code=0 bytes=<B>, then the output
 shc JOB_LIST dev
 shc JOB_CANCEL dev 1                 # drops it if queued, else interrupts it
 shc JOB_CLEANUP dev 1                # frees the job's memory
@@ -250,7 +255,7 @@ Simple text-based protocol over Unix socket:
 #### Synchronous Execution
 | Command | Description |
 |---------|-------------|
-| `EXEC <name> <cmd>` | Execute command (blocks, 30s timeout) |
+| `EXEC <name> <cmd>` | Execute command (blocks, 30s timeout): `OK exit_code=<n\|?> bytes=<b>` then the output |
 | `SCREEN <name>` | Show the visible screen of the session terminal (see below) |
 | `INTERRUPT <name>` | Send SIGINT (Ctrl+C) to the running command; background jobs are left alone |
 | `SETENV <name> <key> <value>` | Set environment variable |
@@ -260,7 +265,7 @@ Simple text-based protocol over Unix socket:
 |---------|-------------|
 | `EXEC_ASYNC <name> <cmd>` | Start async job, returns job ID |
 | `JOB_STATUS <name> <id>` | Get job status: `<STATE> elapsed_ms=<n> [exit_code=<n>]` |
-| `JOB_OUTPUT <name> <id> [partial]` | Get job output |
+| `JOB_OUTPUT <name> <id> [partial]` | Get job output: `OK state=<STATE> exit_code=<n\|?> bytes=<b>` then the output |
 | `JOB_LIST <name>` | List all jobs in session |
 | `JOB_CANCEL <name> <id>` | Cancel running job |
 | `JOB_CLEANUP <name> <id>` | Remove finished job |

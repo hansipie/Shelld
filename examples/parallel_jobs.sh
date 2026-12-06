@@ -162,7 +162,7 @@ while true; do
         printf '  Command: %s\n' "$cmd"
 
         # Show partial output (last 3 lines)
-        output=$(send_cmd "JOB_OUTPUT $session $job_id partial" | tail -n 3 || true)
+        output=$(send_cmd "JOB_OUTPUT $session $job_id partial" | strip_header | tail -n 3 || true)
         if [ -n "$output" ]; then
             echo "$output" | sed 's/^/  > /'
         fi
@@ -211,7 +211,7 @@ for i in "${!job_ids[@]}"; do
             failed_count=$((failed_count + 1))
 
             # Show error output
-            output=$(send_cmd "JOB_OUTPUT $session $job_id" | tail -n 5 || true)
+            output=$(send_cmd "JOB_OUTPUT $session $job_id" | strip_header | tail -n 5 || true)
             if [ -n "$output" ]; then
                 echo "$output" | sed 's/^/    /'
             fi

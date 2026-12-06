@@ -73,19 +73,41 @@ int main(int argc, char *argv[])
     install_handler(SIGCHLD, sigchld_handler, SA_RESTART | SA_NOCLDSTOP);
 
     std::string socket_path = "/tmp/shelld.sock";
-    if (argc > 1)
+    bool legacy_replies = false;
+    bool have_path = false;
+    for (int i = 1; i < argc; ++i)
     {
-        socket_path = argv[1];
+        if (std::strcmp(argv[i], "--legacy-replies") == 0)
+        {
+            legacy_replies = true;
+        }
+        else if (argv[i][0] != '-' && !have_path)
+        {
+            socket_path = argv[i];
+            have_path = true;
+        }
+        else
+        {
+            std::cerr << "Usage: shelld [--legacy-replies] [SOCKET_PATH]\n"
+                         "       shelld --version\n";
+            return 2;
+        }
     }
 
     std::cout << "Starting " << shelld::version_string() << " (PTY mode) on " << socket_path
               << std::endl;
+    if (legacy_replies)
+    {
+        std::cout << "EXEC and JOB_OUTPUT use the legacy reply format (deprecated, will be "
+                     "removed in the next release)"
+                  << std::endl;
+    }
 
     int exit_code = 0;
     std::unique_ptr<shelld::Daemon> daemon;
     try
     {
-        daemon = std::make_unique<shelld::Daemon>(socket_path);
+        daemon = std::make_unique<shelld::Daemon>(socket_path, legacy_replies);
         g_stop_fd = daemon->stop_notify_fd();
         daemon->run();
     }

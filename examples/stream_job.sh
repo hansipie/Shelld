@@ -97,7 +97,7 @@ last_output_hash=""
 # Streaming loop
 while true; do
     # Get partial output (full snapshot of what the job displayed so far)
-    current_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id partial" || true)
+    current_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id partial" | strip_header || true)
 
     # Calculate hash to detect changes
     current_hash=$(echo "$current_output" | md5sum | cut -d' ' -f1)
@@ -144,7 +144,7 @@ done
 # Get final output
 echo ""
 echo -e "${BLUE}Retrieving final output...${NC}"
-final_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id" || true)
+final_output=$(send_cmd "JOB_OUTPUT $SESSION $job_id" | strip_header || true)
 
 echo "========================================"
 echo "$final_output"

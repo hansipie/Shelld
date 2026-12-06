@@ -57,6 +57,7 @@ echo ""
 echo -e "${BLUE}[Test 5/11]${NC} Getting final output..."
 output=$(send_command "JOB_OUTPUT $SESSION_NAME $JOB_ID")
 assert_contains "$output" "Done" "Final output should contain 'Done'"
+assert_contains "$output" "OK state=COMPLETED exit_code=0" "JOB_OUTPUT should start with a state and exit code header"
 echo ""
 
 # Test 6: List all jobs

@@ -240,10 +240,49 @@ namespace shelld
             }
             return cred.uid == geteuid();
         }
+
+        const char *job_state_name(JobState state)
+        {
+            switch (state)
+            {
+            case JobState::RUNNING:
+                return "RUNNING";
+            case JobState::COMPLETED:
+                return "COMPLETED";
+            case JobState::FAILED:
+                return "FAILED";
+            case JobState::TIMEOUT:
+                return "TIMEOUT";
+            case JobState::CANCELLED:
+                return "CANCELLED";
+            }
+            return "UNKNOWN";
+        }
+
+        /// Frames command output so that it cannot be mistaken for a protocol
+        /// error: "OK <fields> exit_code=<N|?> bytes=<B>\n" followed by exactly B
+        /// bytes of output. A non-empty output always ends with a newline.
+        std::string frame_output(const std::string &fields, std::string output,
+                                 const std::optional<int> &exit_code)
+        {
+            if (!output.empty() && output.back() != '\n')
+            {
+                output += '\n';
+            }
+            std::string header = "OK";
+            if (!fields.empty())
+            {
+                header += " " + fields;
+            }
+            header += " exit_code=" + (exit_code ? std::to_string(*exit_code) : std::string("?"));
+            header += " bytes=" + std::to_string(output.size()) + "\n";
+            return header + output;
+        }
     } // namespace
 
-    Daemon::Daemon(const std::string &socket_path)
-        : socket_path_(socket_path), socket_(std::make_unique<UnixSocket>(socket_path))
+    Daemon::Daemon(const std::string &socket_path, bool legacy_replies)
+        : socket_path_(socket_path), legacy_replies_(legacy_replies),
+          socket_(std::make_unique<UnixSocket>(socket_path))
     {
         // Wake pipe: stop() and signal handlers write to it to interrupt run().
         // Non-blocking so a writer can never block, close-on-exec so shells
@@ -562,7 +601,18 @@ namespace shelld
             {
                 std::string error;
                 auto result = session->execute(cmd, &error);
-                response = result ? *result : "ERROR: Execution failed: " + error + "\n";
+                if (!result)
+                {
+                    response = "ERROR: Execution failed: " + error + "\n";
+                }
+                else if (legacy_replies_)
+                {
+                    response = result->output;
+                }
+                else
+                {
+                    response = frame_output("", std::move(result->output), result->exit_code);
+                }
             }
             else
             {
@@ -619,26 +669,8 @@ namespace shelld
                 auto info = session->get_job_info(job_id);
                 if (info)
                 {
-                    std::string state_str;
-                    switch (info->state)
-                    {
-                    case shelld::JobState::RUNNING:
-                        state_str = "RUNNING";
-                        break;
-                    case shelld::JobState::COMPLETED:
-                        state_str = "COMPLETED";
-                        break;
-                    case shelld::JobState::FAILED:
-                        state_str = "FAILED";
-                        break;
-                    case shelld::JobState::TIMEOUT:
-                        state_str = "TIMEOUT";
-                        break;
-                    case shelld::JobState::CANCELLED:
-                        state_str = "CANCELLED";
-                        break;
-                    }
-                    response = state_str + " elapsed_ms=" + std::to_string(info->elapsed_ms);
+                    response = std::string(job_state_name(info->state)) +
+                               " elapsed_ms=" + std::to_string(info->elapsed_ms);
                     if (info->exit_code)
                     {
                         response += " exit_code=" + std::to_string(*info->exit_code);
@@ -672,13 +704,18 @@ namespace shelld
             if (session)
             {
                 auto output = session->get_job_output(job_id, partial);
-                if (output)
+                if (output && legacy_replies_)
                 {
-                    response = *output;
+                    response = std::move(output->output);
                     if (!response.empty() && response.back() != '\n')
                     {
                         response += "\n";
                     }
+                }
+                else if (output)
+                {
+                    response = frame_output(std::string("state=") + job_state_name(output->state),
+                                            std::move(output->output), output->exit_code);
                 }
                 else
                 {
@@ -875,10 +912,14 @@ namespace shelld
                 "  CREATE <name>              - Create a new PTY session\n"
                 "  LIST                       - List all active sessions\n"
                 "  EXEC <name> <cmd>          - Execute command in session (sync, 30s timeout)\n"
+                "                               reply: OK exit_code=<N|?> bytes=<B>, then the "
+                "output\n"
                 "  EXEC_ASYNC <name> <cmd>    - Start async job, returns job ID\n"
                 "  JOB_STATUS <name> <id>     - Get job status (RUNNING/COMPLETED/FAILED/etc, "
                 "exit_code)\n"
                 "  JOB_OUTPUT <name> <id> [partial] - Get job output\n"
+                "                               reply: OK state=<S> exit_code=<N|?> bytes=<B>, "
+                "then the output\n"
                 "  JOB_LIST <name>            - List all jobs in session\n"
                 "  JOB_CANCEL <name> <id>     - Cancel running job\n"
                 "  JOB_CLEANUP <name> <id>    - Remove finished job from tracking\n"

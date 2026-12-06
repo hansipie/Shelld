@@ -45,3 +45,10 @@ print(b"".join(iter(lambda:s.recv(65536),b"")).decode(),end="")' \
             ;;
     esac
 }
+
+# EXEC and JOB_OUTPUT replies start with a header line,
+# "OK [state=S] exit_code=<N|?> bytes=<B>"; strip_header drops it and keeps
+# the command output (an ERROR: reply is passed through).
+strip_header() {
+    sed '1{/^OK .*bytes=[0-9]*$/d}'
+}

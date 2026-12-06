@@ -18,9 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4 spaces, 100 columns), run through `uvx`. CMake targets `format` and
   `format-check`, and a `.githooks/pre-commit` hook that rejects unformatted
   staged C++ files (`git config core.hooksPath .githooks`).
+- `shelld --legacy-replies` keeps the pre-3.0 bare `EXEC`/`JOB_OUTPUT` output
+  for one release, so that clients can migrate. Deprecated.
 
 ### Changed
 
+- **Breaking (protocol, version 3.0.0):** `EXEC` and `JOB_OUTPUT` replies are
+  framed (#5). A header line `OK exit_code=<N|?> bytes=<B>` (`JOB_OUTPUT`:
+  `OK state=<STATE> exit_code=<N|?> bytes=<B>`) is followed by exactly `B`
+  bytes of output. `EXEC` now reports the command's exit code, and `ERROR: ...`
+  only appears in header position: a command printing `ERROR:` is no longer
+  taken as a daemon error.
+- `shelld-cli run` exits with the command's exit code and prints output that
+  starts with `ERROR:` on stdout. `stream` and `follow` exit with the job's
+  exit code when it fails; the interactive `shell` shows `[exit N]` after a
+  failing command.
 - `EXEC` failures now say why: `ERROR: Execution failed: <reason>` (session
   not running, write failure, 30 s timeout with a pointer to `EXEC_ASYNC`, or
   shell died).

@@ -459,9 +459,9 @@ namespace shelld
         }
     }
 
-    std::optional<std::string> PTYSession::execute(const std::string &command, std::string *error)
+    std::optional<CommandResult> PTYSession::execute(const std::string &command, std::string *error)
     {
-        auto fail = [error](const char *reason) -> std::optional<std::string>
+        auto fail = [error](const char *reason) -> std::optional<CommandResult>
         {
             if (error)
             {
@@ -498,13 +498,13 @@ namespace shelld
             if (it != captures_.end() && it->second.finished)
             {
                 bool failed = it->second.failed;
-                std::string output = std::move(it->second.output);
+                CommandResult result{std::move(it->second.output), it->second.exit_code};
                 captures_.erase(it);
                 if (failed)
                 {
                     return fail("the session shell exited or could not receive the command");
                 }
-                return output;
+                return result;
             }
 
             if (std::chrono::steady_clock::now() >= deadline)
@@ -1079,7 +1079,7 @@ namespace shelld
         return info;
     }
 
-    std::optional<std::string> PTYSession::get_job_output(uint64_t job_id, bool partial)
+    std::optional<JobOutput> PTYSession::get_job_output(uint64_t job_id, bool partial)
     {
         std::lock_guard<std::mutex> lock(jobs_mutex_);
         auto it = jobs_.find(job_id);
@@ -1092,7 +1092,7 @@ namespace shelld
 
         if (job.state != JobState::RUNNING)
         {
-            return job.accumulated_output;
+            return JobOutput{job.accumulated_output, job.state, job.exit_code};
         }
 
         // If not requesting partial output, only return for finished jobs
@@ -1106,9 +1106,9 @@ namespace shelld
         auto cap = captures_.find(job.marker_id);
         if (cap == captures_.end())
         {
-            return std::string();
+            return JobOutput{std::string(), job.state, std::nullopt};
         }
-        return render_capture(cap->second);
+        return JobOutput{render_capture(cap->second), job.state, std::nullopt};
     }
 
     bool PTYSession::cancel_job(uint64_t job_id)
