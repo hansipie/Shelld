@@ -582,10 +582,11 @@ RUNNING elapsed_ms=10234
 RUNNING elapsed_ms=20456
 RUNNING elapsed_ms=30782
 ...
-COMPLETED elapsed_ms=298456
+COMPLETED elapsed_ms=298456 exit_code=0
 
 # Retrieve final output
 $ echo "JOB_OUTPUT db_session 1" | nc -U /tmp/shelld.sock
+OK state=COMPLETED exit_code=0 bytes=<B>
 Running migration 001_create_users...
 Running migration 002_add_indexes...
 ...
@@ -620,8 +621,8 @@ echo "=========================================="
 
 last_output=""
 while true; do
-    # Get partial output
-    current_output=$(echo "JOB_OUTPUT $SESSION $job_id partial" | nc -U /tmp/shelld.sock 2>/dev/null)
+    # Get partial output, without the header line (an ERROR: reply is kept)
+    current_output=$(echo "JOB_OUTPUT $SESSION $job_id partial" | nc -U /tmp/shelld.sock 2>/dev/null | sed '1{/^OK state=/d}')
 
     # Print only new lines
     if [ "$current_output" != "$last_output" ]; then
@@ -643,7 +644,7 @@ done
 
 # Final output
 echo "Final output:"
-echo "JOB_OUTPUT $SESSION $job_id" | nc -U /tmp/shelld.sock
+echo "JOB_OUTPUT $SESSION $job_id" | nc -U /tmp/shelld.sock | sed '1{/^OK state=/d}'
 
 # Cleanup
 echo "JOB_CLEANUP $SESSION $job_id" | nc -U /tmp/shelld.sock
@@ -660,7 +661,7 @@ Job 1 started. Streaming output...
 > compiling src/utils.ts
 ...
 ==========================================
-Job finished: COMPLETED elapsed_ms=42156
+Job finished: COMPLETED elapsed_ms=42156 exit_code=0
 ```
 
 ---
@@ -1030,7 +1031,7 @@ queue: a queued job is removed, and only the running job is ever signalled.
 
 ```bash
 # Manual cleanup script
-for session in $(echo "LIST" | nc -U /tmp/shelld.sock | grep -oP '- \K\w+'); do
+for session in $(echo "LIST" | nc -U /tmp/shelld.sock | grep -oP '^  - \K\S+'); do
     job_ids=$(echo "JOB_LIST $session" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
     for job_id in $job_ids; do
         status=$(echo "JOB_STATUS $session $job_id" | nc -U /tmp/shelld.sock)

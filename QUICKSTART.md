@@ -47,6 +47,8 @@ echo "EXEC mysession ls -la" | nc -U /tmp/shelld.sock
 
 # Check current directory
 echo "EXEC mysession pwd" | nc -U /tmp/shelld.sock
+# Output: OK exit_code=0 bytes=11
+#         /home/user
 
 # Create a file
 echo "EXEC mysession touch testfile.txt" | nc -U /tmp/shelld.sock
@@ -54,6 +56,8 @@ echo "EXEC mysession touch testfile.txt" | nc -U /tmp/shelld.sock
 # Verify it was created
 echo "EXEC mysession ls -la testfile.txt" | nc -U /tmp/shelld.sock
 ```
+
+The first line of the reply is a header: the exit code of the command, then the size of the output that follows.
 
 **Note**: The working directory and environment persist between commands!
 
@@ -80,7 +84,7 @@ echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
 # Wait until done
 sleep 3
 echo "JOB_STATUS mysession 1" | nc -U /tmp/shelld.sock
-# Output: COMPLETED elapsed_ms=5234
+# Output: COMPLETED elapsed_ms=5234 exit_code=0
 ```
 
 ---
@@ -95,7 +99,8 @@ echo "EXEC_ASYNC mysession echo Hello from async job" | nc -U /tmp/shelld.sock
 # Get the output
 sleep 1
 echo "JOB_OUTPUT mysession 2" | nc -U /tmp/shelld.sock
-# Output: Hello from async job
+# Output: OK state=COMPLETED exit_code=0 bytes=21
+#         Hello from async job
 
 # Cleanup when done
 echo "JOB_CLEANUP mysession 2" | nc -U /tmp/shelld.sock
@@ -113,7 +118,8 @@ For long commands, poll for partial output to simulate streaming:
 echo "EXEC_ASYNC mysession bash -c 'for i in 1 2 3 4 5; do echo Line \$i; sleep 1; done'" | nc -U /tmp/shelld.sock
 # Output: OK: Job 3
 
-# Poll for partial output (run multiple times)
+# Poll for partial output (run multiple times). Each reply starts with a header,
+# OK state=RUNNING exit_code=? bytes=<B>, followed by the output so far:
 echo "JOB_OUTPUT mysession 3 partial" | nc -U /tmp/shelld.sock
 # After 1s: Line 1
 # After 2s: Line 1
@@ -217,7 +223,7 @@ echo "EXEC_ASYNC build npm run build" | nc -U /tmp/shelld.sock
 
 # Check if it's done
 echo "JOB_STATUS build 1" | nc -U /tmp/shelld.sock
-# Output: COMPLETED elapsed_ms=42156
+# Output: COMPLETED elapsed_ms=42156 exit_code=0
 
 # Get the build output
 echo "JOB_OUTPUT build 1" | nc -U /tmp/shelld.sock
@@ -255,8 +261,9 @@ echo "CREATE db" | nc -U /tmp/shelld.sock
 ```bash
 # Session management
 CREATE <name>                          # Create session
-LIST                                   # List sessions
-DESTROY <name>                         # Destroy session
+LIST                                   # List sessions and their state
+INFO <name>                            # State, cwd, running command, job counts
+DESTROY <name>                         # Destroy session and kill its processes
 
 # Sync execution (blocks, 30s max)
 EXEC <name> <command>                  # Execute and wait

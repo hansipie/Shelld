@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Migrating from 2.0
+
+What a client written for 2.0 has to change:
+
+| Change | What to do |
+|--------|------------|
+| `EXEC` and `JOB_OUTPUT` replies start with a header line (#5) | Read `OK [state=<S>] exit_code=<N\|?> bytes=<B>`, then exactly `B` bytes of output |
+| New job state `QUEUED` (#12) | Wait while the state is `QUEUED` or `RUNNING` |
+| `LIST` shows the session state (#7) | Split the name and the state: `  - dev ALIVE` |
+| A `DEAD` or `DESYNC` session refuses commands, and its name is not reused (#7, #8) | `DESTROY` it, then `CREATE` it again |
+| `DESTROY` and a daemon shutdown kill every process of the session (#10) | Start what must survive with `setsid`, not `nohup` or `disown` |
+| Multi-line requests are rejected (#4) | Write the commands to a script and run it |
+| `shelld-cli run`, `stream` and `follow` exit with the command's exit code (#5) | Expect a non-zero status when the command fails |
+
+`shelld --legacy-replies` only restores the old `EXEC` and `JOB_OUTPUT` format, for
+one release. These replies carry no exit code, so `shelld-cli run` cannot report a
+failed command in that mode. Every other change still applies.
+
 ### Added
 
 - `INFO <session>` and `shelld-cli info` (`:info` in the interactive shell): state,
