@@ -138,7 +138,7 @@ int main(int argc, char *argv[])
     if (legacy_replies)
     {
         std::cout << "EXEC and JOB_OUTPUT use the legacy reply format (deprecated, will be "
-                     "removed in the next release)"
+                     "removed in 4.0.0)"
                   << std::endl;
     }
 

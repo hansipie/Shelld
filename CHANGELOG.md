@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `shelld --legacy-replies` stays available in every 3.x release and will be removed
+  in 4.0.0 (#24). 3.0.0 announced its removal for the next release.
+
 ## [3.0.0] - 2026-12-06
 
 ### Migrating from 2.0

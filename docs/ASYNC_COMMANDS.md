@@ -427,7 +427,7 @@ JOB_OUTPUT <session_name> <job_id> [partial]
   header, so it is never confused with a daemon error.
 - For QUEUED and RUNNING jobs without `partial` flag: `ERROR: Job not found or not ready`
 - A daemon started with `--legacy-replies` returns the bare output (pre-3.0
-  format, deprecated)
+  format, deprecated, to be removed in 4.0.0)
 
 **Behavior**:
 - Without `partial`: Only returns output for finished jobs (COMPLETED, TIMEOUT, CANCELLED)

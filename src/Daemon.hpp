@@ -22,7 +22,7 @@ namespace shelld
     public:
         /// @param legacy_replies Answer EXEC and JOB_OUTPUT with the bare output, as
         ///        before 3.0.0, instead of an "OK exit_code=... bytes=..." header.
-        ///        Kept for one release so that clients can migrate.
+        ///        Deprecated, to be removed in 4.0.0 (#24).
         explicit Daemon(const std::string &socket_path, bool legacy_replies = false);
         ~Daemon();
 
