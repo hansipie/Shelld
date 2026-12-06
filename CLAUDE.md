@@ -199,7 +199,9 @@ Auto-cleanup after 1 hour. Default timeout: 10 minutes.
 
 - **EXEC**: 30-second hard timeout (queue time included), blocks caller; the
   command is interrupted when it expires
-- **Async jobs**: Polling-based pseudo-streaming, not real-time
+- **Async jobs**: Polling-based pseudo-streaming, not real-time. `shelld-cli
+  stream`/`follow` diff output snapshots line by line: a line rewritten in place
+  is printed again (one state per poll)
 - **One command at a time per session**: a long job delays later EXEC/jobs of the
   same session (use several sessions for parallelism)
 - **No interactive stdin**: Cannot respond to prompts; a program ignoring SIGINT

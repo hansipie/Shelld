@@ -66,6 +66,7 @@ run_test_suite "$SCRIPT_DIR/test_api_commands.sh"
 run_test_suite "$SCRIPT_DIR/test_simple_commands.sh"
 run_test_suite "$SCRIPT_DIR/test_directory_change.sh"
 run_test_suite "$SCRIPT_DIR/test_long_commands.sh"
+run_test_suite "$SCRIPT_DIR/test_cli.sh"
 
 # Print final summary
 echo ""

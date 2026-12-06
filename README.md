@@ -134,6 +134,13 @@ code. `stream` and `follow` exit with the job's exit code when it fails (1 if
 it times out or is cancelled), and every command exits with 1 on daemon errors
 (e.g. EXEC timeout), printed on stderr.
 
+`stream` and `follow` poll the job's output (every 0.5 s), which is a snapshot
+of its terminal rather than an append-only log. They print each new line, and
+print a line again when it is rewritten in place: a progress bar shows one
+state per poll, ending with its final one. Lines that scroll out of the job's
+16 MiB scrollback between two polls are not shown; `shelld-cli output` returns
+what is left.
+
 ### Talking to the socket
 
 The protocol is plain text over the Unix socket: **one command per connection,
