@@ -128,7 +128,7 @@ while true; do
     echo -e "${BLUE}Status: $state (${elapsed_sec}s elapsed)${NC}"
 
     # Check if finished
-    if [[ ! $status =~ ^RUNNING ]]; then
+    if [[ ! $status =~ ^(QUEUED|RUNNING) ]]; then
         echo ""
         if [ "$state" = COMPLETED ]; then
             echo -e "${GREEN}Job finished: $status${NC}"

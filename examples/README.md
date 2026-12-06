@@ -188,12 +188,12 @@ echo "EXEC_ASYNC mysession echo Hello" | nc -U /tmp/shelld.sock
 echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
 # Output:
 # Jobs:
-#   - Job 3 (RUNNING): echo Hello
-#   - Job 2 (RUNNING): sleep 10
+#   - Job 3 (QUEUED): echo Hello
+#   - Job 2 (QUEUED): sleep 10
 #   - Job 1 (RUNNING): sleep 5
 ```
 
-`echo Hello` stays `RUNNING` until both `sleep` commands are done: jobs of one
+`echo Hello` stays `QUEUED` until both `sleep` commands are done: jobs of one
 session share a single bash and run one after another. Use one session per job
 (as `parallel_jobs.sh` does) to run them at the same time.
 
@@ -252,12 +252,12 @@ ERROR: Session not found
 echo "CREATE mysession" | nc -U /tmp/shelld.sock
 ```
 
-### Job stuck in RUNNING
+### Job stuck in QUEUED or RUNNING
 
 **Causes**:
 - The command is waiting for input (interactive prompt)
-- An earlier job of the same session is still running (jobs of one session
-  run one after another)
+- `QUEUED`: an earlier command of the same session is still running (jobs of one
+  session run one after another); `INFO mysession` shows which one
 - A pager or full-screen program is open (`less`, `git log`)
 
 **Diagnose**: `echo "SCREEN mysession" | nc -U /tmp/shelld.sock` shows what the

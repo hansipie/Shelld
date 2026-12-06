@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** new job state `QUEUED` for a job that waits for the previous commands
+  of its session (#12). It was reported as `RUNNING`: clients that loop while a job is
+  `RUNNING` must also test `QUEUED`. `INFO` has a `jobs_queued` count.
+- Documented the session contracts in the README and `HELP` (#12): sequential queue,
+  shared sessions, scope of persistence, security model of the socket.
 - Documented the scope of the project (#11): Shelld is a persistent command
   session, not a persistent terminal. No command will type into a running program
   or resize a session.

@@ -92,7 +92,12 @@ Every async job progresses through a state machine:
 
 ```
                     ┌──────────┐
-                    │ RUNNING  │ ←─ Initial state
+                    │  QUEUED  │ ←─ Initial state (JOB_CANCEL → CANCELLED,
+                    └────┬─────┘     shell exit → FAILED)
+                         │ the shell is free
+                         ▼
+                    ┌──────────┐
+                    │ RUNNING  │
                     └────┬─────┘
                          │
         ┌────────────────┼────────────────┬──────────────┐
@@ -104,7 +109,9 @@ Every async job progresses through a state machine:
    (success)      (>timeout)     (JOB_CANCEL)   (error / shell exit)
 ```
 
-- **RUNNING**: Job queued or currently executing
+- **QUEUED**: Job waiting for the previous commands of the session. `EXEC_ASYNC`
+  means that the client does not wait, not that the job runs in parallel
+- **RUNNING**: Job sent to the shell, not finished yet
 - **COMPLETED**: Job finished with exit code 0
 - **FAILED**: Job finished with a non-zero exit code (reported through OSC 133;D),
   or the session shell exited before the job finished (output kept)
@@ -369,7 +376,7 @@ JOB_STATUS <session_name> <job_id>
 ```
 <STATE> elapsed_ms=<milliseconds> [exit_code=<n>]
 ```
-Where `<STATE>` is one of: `RUNNING`, `COMPLETED`, `TIMEOUT`, `CANCELLED`, `FAILED`.
+Where `<STATE>` is one of: `QUEUED`, `RUNNING`, `COMPLETED`, `TIMEOUT`, `CANCELLED`, `FAILED`.
 `exit_code` is present once the shell has reported it (finished jobs, not
 cancelled or timed-out ones). A non-zero exit code gives `FAILED`.
 
@@ -380,8 +387,8 @@ ERROR: Session not found
 ```
 
 **Elapsed time**:
-- For RUNNING jobs: time since start
-- For finished jobs: total execution time
+- For QUEUED and RUNNING jobs: time since `EXEC_ASYNC`
+- For finished jobs: time from `EXEC_ASYNC` to the end, time in the queue included
 
 **Example**:
 ```bash
@@ -411,14 +418,14 @@ JOB_OUTPUT <session_name> <job_id> [partial]
 **Parameters**:
 - `session_name`: Session containing the job
 - `job_id`: Job identifier
-- `partial` (optional): If specified, returns accumulated output even if job is still RUNNING
+- `partial` (optional): If specified, returns accumulated output even if the job is still QUEUED (empty) or RUNNING
 
 **Returns**:
 - A header line `OK state=<STATE> exit_code=<N|?> bytes=<B>`, then exactly `B`
   bytes of output (may be empty). `exit_code=?` while the job runs, or if the
   shell did not report it. Output that starts with `ERROR:` stays after the
   header, so it is never confused with a daemon error.
-- For RUNNING jobs without `partial` flag: `ERROR: Job not found or not ready`
+- For QUEUED and RUNNING jobs without `partial` flag: `ERROR: Job not found or not ready`
 - A daemon started with `--legacy-replies` returns the bare output (pre-3.0
   format, deprecated)
 
@@ -625,7 +632,7 @@ while true; do
 
     # Check if job finished
     status=$(echo "JOB_STATUS $SESSION $job_id" | nc -U /tmp/shelld.sock)
-    if [[ ! $status =~ ^RUNNING ]]; then
+    if [[ ! $status =~ ^(QUEUED|RUNNING) ]]; then
         echo "=========================================="
         echo "Job finished: $status"
         break
@@ -666,12 +673,13 @@ Job finished: COMPLETED elapsed_ms=42156
 #!/bin/bash
 # parallel_tests.sh
 
-SESSION="test_session"
+# One session per job: jobs of the same session run one after another
+for s in unit integration e2e; do echo "CREATE test_$s" | nc -U /tmp/shelld.sock; done
 
 # Start multiple jobs
-job1=$(echo "EXEC_ASYNC $SESSION npm run test:unit" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
-job2=$(echo "EXEC_ASYNC $SESSION npm run test:integration" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
-job3=$(echo "EXEC_ASYNC $SESSION npm run test:e2e" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+job1=$(echo "EXEC_ASYNC test_unit npm run test:unit" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+job2=$(echo "EXEC_ASYNC test_integration npm run test:integration" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
+job3=$(echo "EXEC_ASYNC test_e2e npm run test:e2e" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
 
 echo "Started jobs: $job1 (unit), $job2 (integration), $job3 (e2e)"
 
@@ -681,16 +689,16 @@ while true; do
     echo "=== Test Dashboard ==="
     echo ""
 
-    status1=$(echo "JOB_STATUS $SESSION $job1" | nc -U /tmp/shelld.sock)
-    status2=$(echo "JOB_STATUS $SESSION $job2" | nc -U /tmp/shelld.sock)
-    status3=$(echo "JOB_STATUS $SESSION $job3" | nc -U /tmp/shelld.sock)
+    status1=$(echo "JOB_STATUS test_unit $job1" | nc -U /tmp/shelld.sock)
+    status2=$(echo "JOB_STATUS test_integration $job2" | nc -U /tmp/shelld.sock)
+    status3=$(echo "JOB_STATUS test_e2e $job3" | nc -U /tmp/shelld.sock)
 
     echo "Unit tests:        $status1"
     echo "Integration tests: $status2"
     echo "E2E tests:         $status3"
 
     # Check if all finished
-    if [[ ! $status1 =~ RUNNING ]] && [[ ! $status2 =~ RUNNING ]] && [[ ! $status3 =~ RUNNING ]]; then
+    if [[ ! "$status1 $status2 $status3" =~ QUEUED|RUNNING ]]; then
         echo ""
         echo "All tests completed!"
         break
@@ -702,11 +710,11 @@ done
 # Show summary
 echo ""
 echo "=== Results ==="
-echo "JOB_OUTPUT $SESSION $job1" | nc -U /tmp/shelld.sock | tail -5
+echo "JOB_OUTPUT test_unit $job1" | nc -U /tmp/shelld.sock | tail -5
 echo "---"
-echo "JOB_OUTPUT $SESSION $job2" | nc -U /tmp/shelld.sock | tail -5
+echo "JOB_OUTPUT test_integration $job2" | nc -U /tmp/shelld.sock | tail -5
 echo "---"
-echo "JOB_OUTPUT $SESSION $job3" | nc -U /tmp/shelld.sock | tail -5
+echo "JOB_OUTPUT test_e2e $job3" | nc -U /tmp/shelld.sock | tail -5
 ```
 
 ---
@@ -904,7 +912,7 @@ EXEC_ASYNC mysession mkdir -p /tmp/mydir
 
 ## Troubleshooting
 
-### Problem: Job stuck in RUNNING forever
+### Problem: Job stuck in QUEUED or RUNNING forever
 
 **Symptoms**:
 ```bash
@@ -915,7 +923,7 @@ RUNNING elapsed_ms=999999999
 **Causes**:
 1. Command is waiting for input (interactive prompt)
 2. A full-screen program is still open (`less`, `vim`, `top`)
-3. The job is still queued behind another command of the same session
+3. `QUEUED`: another command of the same session is running (see `INFO`)
 4. The command has unbalanced quotes or braces, so bash waits for more input
 
 **Diagnose with SCREEN** to see what the terminal displays right now:
@@ -1026,7 +1034,7 @@ for session in $(echo "LIST" | nc -U /tmp/shelld.sock | grep -oP '- \K\w+'); do
     job_ids=$(echo "JOB_LIST $session" | nc -U /tmp/shelld.sock | grep -oP 'Job \K\d+')
     for job_id in $job_ids; do
         status=$(echo "JOB_STATUS $session $job_id" | nc -U /tmp/shelld.sock)
-        if [[ ! $status =~ RUNNING ]]; then
+        if [[ ! $status =~ ^(QUEUED|RUNNING) ]]; then
             echo "JOB_CLEANUP $session $job_id" | nc -U /tmp/shelld.sock
         fi
     done
@@ -1127,7 +1135,7 @@ JOB_CANCEL <sess> <id>          → OK: Job cancelled
 JOB_CLEANUP <sess> <id>         → OK: Job removed
 SCREEN <sess>                   → # screen=... header + visible rows
 
-States: RUNNING | COMPLETED | FAILED (exit code ≠ 0) | TIMEOUT | CANCELLED
+States: QUEUED | RUNNING | COMPLETED | FAILED (exit code ≠ 0) | TIMEOUT | CANCELLED
 
 Timeouts:
   - Default: 10 minutes (600,000 ms)

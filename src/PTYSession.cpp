@@ -1500,7 +1500,7 @@ namespace shelld
 
         for (const auto &[_, job] : jobs_)
         {
-            ++info.jobs[job.state];
+            ++info.jobs[reported_state(job)];
         }
         return info;
     }
@@ -1553,6 +1553,19 @@ namespace shelld
         return job_id;
     }
 
+    JobState PTYSession::reported_state(const Job &job) const
+    {
+        if (job.state == JobState::RUNNING)
+        {
+            auto cap = captures_.find(job.marker_id);
+            if (cap != captures_.end() && !cap->second.dispatched_at)
+            {
+                return JobState::QUEUED;
+            }
+        }
+        return job.state;
+    }
+
     std::optional<JobInfo> PTYSession::get_job_info(uint64_t job_id)
     {
         std::lock_guard<std::mutex> lock(jobs_mutex_);
@@ -1581,6 +1594,7 @@ namespace shelld
             std::lock_guard<std::mutex> output_lock(output_mutex_);
             auto cap = captures_.find(job.marker_id);
             info.has_output = cap != captures_.end() && cap->second.started;
+            info.state = reported_state(job);
         }
 
         return info;
@@ -1615,7 +1629,7 @@ namespace shelld
         {
             return JobOutput{std::string(), job.state, std::nullopt};
         }
-        return JobOutput{render_capture(cap->second), job.state, std::nullopt};
+        return JobOutput{render_capture(cap->second), reported_state(job), std::nullopt};
     }
 
     bool PTYSession::cancel_job(uint64_t job_id)

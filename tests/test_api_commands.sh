@@ -174,6 +174,16 @@ output=$(send_command "INFO $INFO_SESSION")
 assert_contains "$output" "^running=job:1$" "INFO should show the running job"
 assert_contains "$output" "^queue_depth=1$" "INFO should show the queue depth"
 assert_contains "$output" "^idle_ms=0$" "A busy session should not be idle"
+assert_contains "$output" "^jobs_queued=1$" "INFO should count queued jobs"
+assert_contains "$output" "^jobs_running=1$" "A queued job should not count as running"
+# QUEUED state (#12)
+output=$(send_command "JOB_STATUS $INFO_SESSION 2")
+assert_contains "$output" "^QUEUED elapsed_ms=" "A job waiting for the shell should be QUEUED"
+output=$(send_command "JOB_OUTPUT $INFO_SESSION 2 partial")
+assert_equals "$output" "OK state=QUEUED exit_code=? bytes=0" "A queued job should have no output"
+output=$(send_command "JOB_LIST $INFO_SESSION")
+assert_contains "$output" "Job 1 (RUNNING)" "JOB_LIST should show the running job"
+assert_contains "$output" "Job 2 (QUEUED)" "JOB_LIST should show the queued job"
 send_command "JOB_CANCEL $INFO_SESSION 1" >/dev/null
 for _ in $(seq 100); do
     send_command "JOB_STATUS $INFO_SESSION 2" | grep -q "^COMPLETED" && break

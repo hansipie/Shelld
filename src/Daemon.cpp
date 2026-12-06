@@ -246,6 +246,8 @@ namespace shelld
         {
             switch (state)
             {
+            case JobState::QUEUED:
+                return "QUEUED";
             case JobState::RUNNING:
                 return "RUNNING";
             case JobState::COMPLETED:
@@ -306,6 +308,7 @@ namespace shelld
                 << "running=" << info.running << "\n"
                 << "queue_depth=" << info.queue_depth << "\n"
                 << "processes=" << (info.processes ? std::to_string(*info.processes) : "?") << "\n"
+                << "jobs_queued=" << jobs(JobState::QUEUED) << "\n"
                 << "jobs_running=" << jobs(JobState::RUNNING) << "\n"
                 << "jobs_completed=" << jobs(JobState::COMPLETED) << "\n"
                 << "jobs_failed=" << jobs(JobState::FAILED) << "\n"
@@ -848,27 +851,8 @@ namespace shelld
                     auto info = session->get_job_info(id);
                     if (info)
                     {
-                        std::string state_str;
-                        switch (info->state)
-                        {
-                        case shelld::JobState::RUNNING:
-                            state_str = "RUNNING";
-                            break;
-                        case shelld::JobState::COMPLETED:
-                            state_str = "COMPLETED";
-                            break;
-                        case shelld::JobState::FAILED:
-                            state_str = "FAILED";
-                            break;
-                        case shelld::JobState::TIMEOUT:
-                            state_str = "TIMEOUT";
-                            break;
-                        case shelld::JobState::CANCELLED:
-                            state_str = "CANCELLED";
-                            break;
-                        }
-                        response += "  - Job " + std::to_string(id) + " (" + state_str +
-                                    "): " + info->command + "\n";
+                        response += "  - Job " + std::to_string(id) + " (" +
+                                    job_state_name(info->state) + "): " + info->command + "\n";
                     }
                 }
             }
@@ -1016,14 +1000,14 @@ namespace shelld
                 "  EXEC <name> <cmd>          - Execute command in session (sync, 30s timeout)\n"
                 "                               reply: OK exit_code=<N|?> bytes=<B>, then the "
                 "output\n"
-                "  EXEC_ASYNC <name> <cmd>    - Start async job, returns job ID\n"
-                "  JOB_STATUS <name> <id>     - Get job status (RUNNING/COMPLETED/FAILED/etc, "
-                "exit_code)\n"
+                "  EXEC_ASYNC <name> <cmd>    - Queue a job and return its ID without waiting\n"
+                "  JOB_STATUS <name> <id>     - Get job status (QUEUED/RUNNING/COMPLETED/"
+                "FAILED/TIMEOUT/CANCELLED, exit_code)\n"
                 "  JOB_OUTPUT <name> <id> [partial] - Get job output\n"
                 "                               reply: OK state=<S> exit_code=<N|?> bytes=<B>, "
                 "then the output\n"
                 "  JOB_LIST <name>            - List all jobs in session\n"
-                "  JOB_CANCEL <name> <id>     - Cancel running job\n"
+                "  JOB_CANCEL <name> <id>     - Cancel a queued or running job\n"
                 "  JOB_CLEANUP <name> <id>    - Remove finished job from tracking\n"
                 "  SCREEN <name>              - Show what the session's terminal displays\n"
                 "  INTERRUPT <name>           - Ctrl+C to the running command\n"
@@ -1031,7 +1015,17 @@ namespace shelld
                 "  DESTROY <name>             - Destroy a session and kill all its processes\n"
                 "  VERSION                    - Show shelld and libghostty-vt versions\n"
                 "  HELP                       - Show this help message\n"
-                "  EXIT                       - Stop the daemon\n";
+                "  EXIT                       - Stop the daemon\n"
+                "\n"
+                "Notes:\n"
+                "  - A session runs one command at a time, in order. EXEC_ASYNC does not make\n"
+                "    jobs parallel: use several sessions.\n"
+                "  - Any client can change, interrupt or destroy any session: use one session\n"
+                "    per client or agent.\n"
+                "  - Sessions and jobs live in memory: they survive a client disconnection, not\n"
+                "    a daemon restart.\n"
+                "  - Access to the socket is the right to run any command as the daemon's user.\n"
+                "    Never share it with untrusted code or over a network.\n";
         }
         else if (action == "EXIT")
         {

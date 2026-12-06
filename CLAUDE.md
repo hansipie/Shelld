@@ -199,9 +199,21 @@ src/
 - Env var keys validated: `^[A-Za-z_][A-Za-z0-9_]*$`
 
 ### Job States
-`RUNNING` → `COMPLETED` | `FAILED` | `TIMEOUT` | `CANCELLED`
+`QUEUED` → `RUNNING` → `COMPLETED` | `FAILED` | `TIMEOUT` | `CANCELLED`
 
 `FAILED` = non-zero exit code. `JOB_STATUS` appends `exit_code=N` when known.
+`QUEUED` is derived when a job is read (`reported_state()`: its capture has no
+`dispatched_at`); `Job::state` stays `RUNNING` until the job is finished. A client
+waiting for a job must test both. `elapsed_ms` counts from `EXEC_ASYNC`.
+
+### Session Contracts
+- Sequential: one FIFO per session; `EXEC_ASYNC` = the client does not wait, not
+  parallel execution. Parallelism = several sessions
+- Shared: any client can change, interrupt or destroy any session, and jobs do not
+  record their submitter. Recommend one session per client or agent
+- Persistence: survives client disconnections only, not a daemon restart or crash
+- Security: the socket is the user's full execution capability (any command, plus
+  `EXIT`). Never expose it to untrusted containers or forward it over a network
 
 ### Session States
 `ALIVE` → `DESYNC` (lost markers, see Command Queue) | `DEAD` (shell exited)

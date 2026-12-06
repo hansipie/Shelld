@@ -59,7 +59,6 @@ Current version: 3.0.0
 
 - **Automation**: Execute scripts/commands from other applications
 - **CI/CD Integration**: Entry point for automation pipelines
-- **Remote execution**: Execute commands remotely via API
 - **IDE/Editors**: Run builds, tests and tools in a persistent context
 - **AI agents**: Run commands in a persistent shell and read back what a full-screen program displays
 
@@ -205,7 +204,8 @@ shc JOB_CANCEL dev 1                 # drops it if queued, else interrupts it
 shc JOB_CLEANUP dev 1                # frees the job's memory
 ```
 
-- **States**: `RUNNING` (queued or executing), then `COMPLETED`, `FAILED`
+- **States**: `QUEUED` (waiting for the previous commands of the session), `RUNNING`,
+  then `COMPLETED`, `FAILED`
   (non-zero exit code, or the shell exited), `TIMEOUT` (10 minutes of execution
   by default; the command is interrupted) or `CANCELLED`.
 - **Cleanup**: finished jobs are removed automatically after one hour, except in
@@ -215,7 +215,7 @@ Waiting for a job in a script:
 
 ```bash
 id=$(shc EXEC_ASYNC dev 'sleep 5 && echo done' | grep -o '[0-9]\+')
-while shc JOB_STATUS dev "$id" | grep -q '^RUNNING'; do sleep 1; done
+while shc JOB_STATUS dev "$id" | grep -qE '^(QUEUED|RUNNING)'; do sleep 1; done
 shc JOB_STATUS dev "$id"; shc JOB_OUTPUT dev "$id"
 ```
 
@@ -296,7 +296,7 @@ by a `/proc` mounted with `hidepid=2` are not counted).
 | `running` | `none`, `exec`, `job:<id>`, or `internal` (`SETENV`, resync probe) |
 | `queue_depth` | Commands waiting for the shell |
 | `processes` | Processes of the session besides the shell, background ones included (`?` if `/proc` is not usable) |
-| `jobs_running`, `jobs_completed`, `jobs_failed`, `jobs_timeout`, `jobs_cancelled` | Tracked jobs per state |
+| `jobs_queued`, `jobs_running`, `jobs_completed`, `jobs_failed`, `jobs_timeout`, `jobs_cancelled` | Tracked jobs per state |
 
 More keys may be added: ignore the ones you do not know.
 
@@ -311,19 +311,22 @@ More keys may be added: ignore the ones you do not know.
 #### Asynchronous Execution
 | Command | Description |
 |---------|-------------|
-| `EXEC_ASYNC <name> <cmd>` | Start async job, returns job ID |
+| `EXEC_ASYNC <name> <cmd>` | Queue a job and return its ID without waiting |
 | `JOB_STATUS <name> <id>` | Get job status: `<STATE> elapsed_ms=<n> [exit_code=<n>]` |
 | `JOB_OUTPUT <name> <id> [partial]` | Get job output: `OK state=<STATE> exit_code=<n\|?> bytes=<b>` then the output |
 | `JOB_LIST <name>` | List all jobs in session |
-| `JOB_CANCEL <name> <id>` | Cancel running job |
+| `JOB_CANCEL <name> <id>` | Cancel a queued or running job |
 | `JOB_CLEANUP <name> <id>` | Remove finished job |
 
 **Job States**:
-- `RUNNING`: the job has not finished yet
+- `QUEUED`: the job waits for the previous commands of the session
+- `RUNNING`: the job was sent to the shell and has not finished yet
 - `COMPLETED`: the command exited with code 0
 - `FAILED`: the command exited with a non-zero code (reported as `exit_code=<n>`)
-- `TIMEOUT`: the job exceeded its time limit (10 minutes by default)
+- `TIMEOUT`: the job exceeded its time limit (10 minutes by default, time in the queue excluded)
 - `CANCELLED`: the job was stopped with `JOB_CANCEL`
+
+`QUEUED` and `RUNNING` are the only states that are not final: a client that waits for a job must test both. `elapsed_ms` counts from `EXEC_ASYNC`, time in the queue included.
 
 #### Screen Snapshot
 
@@ -359,6 +362,13 @@ Each command's output is captured as the text the terminal would show for it. Ou
 | Socket path | Unix socket location (first argument of `shelld`) | `/tmp/shelld.sock` |
 | Session geometry | Terminal size of every new session | 120x40 |
 
+## Session Contracts
+
+- **A session is sequential.** It is one queue in front of one shell: commands run one at a time, in the order they arrive. `EXEC_ASYNC` means that the client does not wait, not that the job runs in parallel. Use several sessions for parallelism.
+- **A session has no owner.** Any client can `cd`, change the environment, `INTERRUPT`, `JOB_CANCEL` or `DESTROY` in any session, and jobs do not record who submitted them. Use one session per client or agent.
+- **State persists as long as the daemon.** Sessions and jobs survive client disconnections, not a daemon restart, a crash or a reboot. Everything is in memory: write to a file what you need to keep.
+- **The socket is full access to your account.** Whoever can connect can run any command as the daemon's user, and stop the daemon with `EXIT`. See [Security](#security).
+
 ## Limitations
 
 - **EXEC**: 30-second hard timeout (including time queued behind other commands), blocks the caller; the command is interrupted when it expires. Use `EXEC_ASYNC` for longer commands.
@@ -379,6 +389,8 @@ Each command's output is captured as the text the terminal would show for it. Ou
 - **Client UID verification**: connections from a user other than the daemon's are rejected (`SO_PEERCRED`)
 - **Safe socket path**: shelld refuses to start over a regular file or over a socket another daemon listens on; only a stale socket is replaced, and only its own socket file is removed on exit
 - **No descriptor leaks**: session shells inherit only stdin, stdout and stderr
+
+These checks keep other users out, nothing more. There is no authentication, no per-session permission and no sandbox: access to the socket is equivalent to a shell as the daemon's user. Do not mount it into an untrusted container, and do not forward it over a network (`socat`, `ssh -L`...): the forwarding process has your UID, so the UID check no longer protects anything.
 
 ## Similar Projects
 

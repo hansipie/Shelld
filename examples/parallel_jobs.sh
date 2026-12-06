@@ -140,7 +140,7 @@ while true; do
 
         # Color based on state
         case "$state" in
-            RUNNING)
+            QUEUED | RUNNING)
                 color=$YELLOW
                 all_done=false
                 ;;
