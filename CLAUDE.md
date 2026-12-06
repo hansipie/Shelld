@@ -78,6 +78,7 @@ echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
 echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
 echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
 echo "SCREEN mysession" | nc -U /tmp/shelld.sock
+echo "INTERRUPT mysession" | nc -U /tmp/shelld.sock   # Ctrl+C to the running command
 echo "LIST" | nc -U /tmp/shelld.sock
 echo "DESTROY mysession" | nc -U /tmp/shelld.sock
 echo "VERSION" | nc -U /tmp/shelld.sock

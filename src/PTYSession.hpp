@@ -99,8 +99,10 @@ namespace shelld
         /// Throws std::invalid_argument if key is invalid
         void set_env(const std::string &key, const std::string &value);
 
-        /// Sends a signal to the bash process group (e.g., SIGINT for Ctrl+C)
-        bool send_signal(int signum);
+        /// Sends SIGINT to the command running in the shell, as Ctrl+C would.
+        /// Returns false if no command is running (nothing is signalled, so
+        /// background jobs are left alone).
+        bool interrupt();
 
         /// Returns true if the session is still active
         bool is_alive() const;

@@ -777,14 +777,7 @@ namespace shelld
             auto session = get_session(session_name);
             if (session)
             {
-                if (session->send_signal(SIGINT))
-                {
-                    response = "OK: Signal sent\n";
-                }
-                else
-                {
-                    response = "ERROR: Failed to send signal\n";
-                }
+                response = session->interrupt() ? "OK: Signal sent\n" : "OK: No command running\n";
             }
             else
             {
@@ -854,7 +847,7 @@ namespace shelld
                 "  JOB_CANCEL <name> <id>     - Cancel running job\n"
                 "  JOB_CLEANUP <name> <id>    - Remove finished job from tracking\n"
                 "  SCREEN <name>              - Show what the session's terminal displays\n"
-                "  INTERRUPT <name>           - Send SIGINT (Ctrl+C) to session\n"
+                "  INTERRUPT <name>           - Ctrl+C to the running command\n"
                 "  SETENV <name> <k> <v>      - Set environment variable\n"
                 "  DESTROY <name>             - Destroy a session\n"
                 "  VERSION                    - Show shelld and libghostty-vt versions\n"

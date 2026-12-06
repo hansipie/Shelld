@@ -967,15 +967,17 @@ namespace shelld
         }
     }
 
-    bool PTYSession::send_signal(int signum)
+    bool PTYSession::interrupt()
     {
-        if (bash_pid_ <= 0)
+        // With job control the running command is in its own process group,
+        // not bash's: signalling bash's group would miss it.
+        std::lock_guard<std::mutex> lock(output_mutex_);
+        if (busy_marker_ == 0 || !shell_running_)
         {
             return false;
         }
-
-        // Send to process group (negative PID) to signal all child processes
-        return kill(-bash_pid_, signum) == 0;
+        signal_foreground(SIGINT);
+        return true;
     }
 
     ScreenSnapshot PTYSession::screen_snapshot()
@@ -1192,6 +1194,9 @@ namespace shelld
     {
         // Send signal only to bash's direct children (not bash itself) using
         // /proc/PID/task/PID/children so that bash keeps running for future jobs.
+        // Only children in bash's own process group belong to the running
+        // command: background jobs (`cmd &`) have their own group and must be
+        // left alone, as with Ctrl+C in a real terminal.
         std::string path = "/proc/" + std::to_string(bash_pid_) + "/task/" +
                            std::to_string(bash_pid_) + "/children";
         std::ifstream f(path);
@@ -1200,7 +1205,10 @@ namespace shelld
             pid_t child_pid;
             while (f >> child_pid)
             {
-                kill(child_pid, signum);
+                if (getpgid(child_pid) == bash_pid_)
+                {
+                    kill(child_pid, signum);
+                }
             }
         }
     }
