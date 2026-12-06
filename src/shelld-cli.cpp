@@ -382,6 +382,7 @@ namespace
               "  ls                          List sessions\n"
               "  new <session>               Create a session\n"
               "  rm <session>                Destroy a session\n"
+              "  info <session>              Show state, cwd, activity and job counts\n"
               "  shell <session>             Interactive prompt (creates the session if needed)\n"
               "\n"
               "Running commands:\n"
@@ -416,7 +417,8 @@ namespace
                      "  :bg <cmd>     run in background      :jobs         list jobs\n"
                      "  :follow <id>  stream a job's output  :cancel <id>  cancel a job\n"
                      "  :stream <cmd> run long command, streaming its output\n"
-                     "  :int          send Ctrl-C            :help         this help\n"
+                     "  :int          send Ctrl-C            :info         session state\n"
+                     "  :help         this help\n"
                      "  :quit         leave (session keeps running; Ctrl-D works too)\n";
     }
 
@@ -474,6 +476,8 @@ namespace
                     shell_help();
                 else if (cmd == ":jobs")
                     emit(request("JOB_LIST " + session));
+                else if (cmd == ":info")
+                    emit(request("INFO " + session));
                 else if (cmd == ":int")
                     emit(request("INTERRUPT " + session));
                 else if (cmd == ":cancel" && !rest.empty())
@@ -537,9 +541,10 @@ namespace
         }
 
         static const std::vector<std::string> known = {
-            "ls",     "list", "stop",   "raw",    "new",       "create", "rm",     "destroy",
-            "shell",  "sh",   "jobs",   "int",    "interrupt", "run",    "exec",   "bg",
-            "stream", "env",  "setenv", "status", "output",    "follow", "cancel", "clean"};
+            "ls",      "list",   "stop",   "raw",  "new",    "create",    "rm",
+            "destroy", "shell",  "sh",     "jobs", "int",    "interrupt", "run",
+            "exec",    "bg",     "stream", "env",  "setenv", "status",    "output",
+            "follow",  "cancel", "clean",  "info"};
         if (std::find(known.begin(), known.end(), cmd) == known.end())
         {
             std::cerr << "shelld-cli: unknown command '" << cmd << "'\n\n";
@@ -567,6 +572,8 @@ namespace
             return emit(request("DESTROY " + s));
         if (cmd == "shell" || cmd == "sh")
             return interactive(s);
+        if (cmd == "info")
+            return emit(request("INFO " + s));
         if (cmd == "jobs")
             return emit(request("JOB_LIST " + s));
         if (cmd == "int" || cmd == "interrupt")

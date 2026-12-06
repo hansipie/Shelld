@@ -79,6 +79,7 @@ echo "JOB_CANCEL mysession 1" | nc -U /tmp/shelld.sock
 echo "JOB_CLEANUP mysession 1" | nc -U /tmp/shelld.sock
 echo "SCREEN mysession" | nc -U /tmp/shelld.sock
 echo "INTERRUPT mysession" | nc -U /tmp/shelld.sock   # Ctrl+C to the running command
+echo "INFO mysession" | nc -U /tmp/shelld.sock
 echo "LIST" | nc -U /tmp/shelld.sock
 echo "DESTROY mysession" | nc -U /tmp/shelld.sock
 echo "VERSION" | nc -U /tmp/shelld.sock
@@ -202,6 +203,12 @@ src/
 `LIST` prints `  - <name> <STATE>`. DESYNC and DEAD are final (no respawn): commands
 are refused, jobs and screen are kept until `DESTROY`, and `CREATE` on that name
 fails with an error asking for `DESTROY` first.
+
+### INFO
+`INFO <name>` returns one `key=value` per line (state, pid, cwd, age_ms, idle_ms,
+last_exit_code, running, queue_depth, jobs_<state>). `cwd` is escaped to stay on one
+line. Commands carry a `CommandOrigin` (EXEC, JOB, INTERNAL): SETENV's export and the
+resync probe are INTERNAL and change neither `last_exit_code` nor `idle_ms`.
 
 ### SCREEN
 `SCREEN <name>` returns a header `# screen=primary|alternate cols=C rows=R cursor=X,Y`

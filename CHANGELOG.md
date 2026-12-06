@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `INFO <session>` and `shelld-cli info` (`:info` in the interactive shell): state,
+  shell pid, cwd, age, idle time, last exit code, running command, queue depth
+  and job counts, one `key=value` per line (#9).
 - clang-format 23.1.5 as the C++ formatter (`.clang-format`: Allman braces,
   4 spaces, 100 columns), run through `uvx`. CMake targets `format` and
   `format-check`, and a `.githooks/pre-commit` hook that rejects unformatted
