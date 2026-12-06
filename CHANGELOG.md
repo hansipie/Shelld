@@ -5,12 +5,14 @@ All notable changes to Shelld are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> The repository has no release tags yet. Versions before 2.0.0 were
+> 3.0.0 is the first tagged release. Versions before 2.0.0 were
 > reconstructed from the git history: 0.1.0 is the version set in
 > `src/CMakeLists.txt` at the C++ rewrite, and 1.0.0 is the version announced
 > in `docs/README.md` for the PTY + async release (CMake still said 0.1.0 then).
 
 ## [Unreleased]
+
+## [3.0.0] - 2026-12-06
 
 ### Migrating from 2.0
 
@@ -84,6 +86,17 @@ failed command in that mode. Every other change still applies.
   commands containing a newline.
 - `INTERRUPT` with no command running answers `OK: No command running` and
   signals nothing.
+- All C++ sources reformatted with clang-format (style only, no behavior
+  change; the commit is listed in `.git-blame-ignore-revs`).
+- `examples/parallel_jobs.sh` creates one session per command
+  (`<prefix>_job1`, `<prefix>_job2`, ...) so the jobs really run in parallel
+  (jobs of one session share a single bash and run one after another). Each
+  session starts in the caller's directory and is destroyed on exit, including
+  on Ctrl+C. The first argument is now a session prefix.
+- `examples/stream_job.sh` exits with the job's own exit code when the job
+  ends `FAILED` (1 if unknown), and shows failures in red.
+- Both example scripts clear the screen only when writing to a terminal, so
+  they work in CI (no `TERM`) and with redirected output.
 
 ### Fixed
 
@@ -96,20 +109,17 @@ failed command in that mode. Every other change still applies.
   queued commands fail and `EXEC`, `EXEC_ASYNC` and `SETENV` answer
   `ERROR: ... session is out of sync (<reason>) ...` at once instead of timing
   out. `SETENV` now reports such runtime errors instead of failing silently.
-
 - `shelld-cli stream`/`follow` (and `:follow`, `:stream`) compare output
   snapshots line by line instead of by byte offset (#6). A line rewritten in
   place (`\r` progress bars, erased lines) is printed again with its new
   content; before, it was never reprinted, and a line rewritten shorter hid
   every line after it. Lines dropped from the top of the scrollback are no
   longer printed twice.
-
 - `INTERRUPT` stops the running command. It signalled bash's process group,
   which does not contain the command under job control (#3).
 - Interrupting, cancelling or timing out a command that runs in bash itself
   (e.g. a builtin loop) no longer kills the session's background jobs
   (`cmd &`).
-
 - `JOB_STATUS`, `JOB_OUTPUT`, `JOB_CANCEL` and `JOB_CLEANUP` without a valid
   job id return `ERROR: Usage: ...` instead of acting on an unset id.
 - `SETENV` no longer writes the variable's value to the daemon's debug log.
@@ -146,32 +156,6 @@ failed command in that mode. Every other change still applies.
   works as in a terminal).
 - Destroying a session no longer always waits 1 s: bash gets SIGHUP (it
   ignores SIGTERM), and an already reaped shell is detected.
-
-### Removed
-
-- The legacy popen-based `Session` class (`src/Session.hpp`/`.cpp`). It was
-  not compiled or referenced since the move to `PTYSession`.
-- Unused functions: `PTYSession::get_env`, `get_job_state`, `set_window_size`,
-  `set_working_directory`, `working_directory`, `escape_shell_double_quotes`
-  and `VirtualTerminal::handle`.
-
-### Changed
-
-- All C++ sources reformatted with clang-format (style only, no behavior
-  change; the commit is listed in `.git-blame-ignore-revs`).
-
-- `examples/parallel_jobs.sh` creates one session per command
-  (`<prefix>_job1`, `<prefix>_job2`, ...) so the jobs really run in parallel
-  (jobs of one session share a single bash and run one after another). Each
-  session starts in the caller's directory and is destroyed on exit, including
-  on Ctrl+C. The first argument is now a session prefix.
-- `examples/stream_job.sh` exits with the job's own exit code when the job
-  ends `FAILED` (1 if unknown), and shows failures in red.
-- Both example scripts clear the screen only when writing to a terminal, so
-  they work in CI (no `TERM`) and with redirected output.
-
-### Fixed
-
 - `examples/parallel_jobs.sh` stopped after the first completed job:
   `((count++))` returned status 1 under `set -e` when the counter was 0. Later
   jobs were neither reported nor cleaned up, and the script always failed.
@@ -184,14 +168,19 @@ failed command in that mode. Every other change still applies.
   `docs/ASYNC_COMMANDS.md` no longer wrap commands in quotes. Bash received
   the quotes literally, so the jobs failed with exit code 127.
 
+### Removed
+
+- The legacy popen-based `Session` class (`src/Session.hpp`/`.cpp`). It was
+  not compiled or referenced since the move to `PTYSession`.
+- Unused functions: `PTYSession::get_env`, `get_job_state`, `set_window_size`,
+  `set_working_directory`, `working_directory`, `escape_shell_double_quotes`
+  and `VirtualTerminal::handle`.
+
 ### Documentation
 
 - Document in `examples/README.md` and `docs/ASYNC_COMMANDS.md` that jobs of
   one session run one after another, that `JOB_OUTPUT partial` returns full
   snapshots, and the `FAILED` state with `exit_code=`.
-- Fix the troubleshooting entry on `JOB_CANCEL`: cancelling a job that is still
-  waiting its turn interrupts the job running in the same session.
-
 - Rewrite the README usage guide: socket clients (`nc`, `socat`) and a
   Python/uv `shc` helper for systems without netcat, synchronous and
   asynchronous workflows, `SCREEN`, tips and limitations.
