@@ -988,8 +988,9 @@ TIMEOUT elapsed_ms=600000
 Currently, timeout is hardcoded to 10 minutes. For longer jobs, use a workaround:
 
 ```bash
-# Run job detached with nohup
-EXEC_ASYNC mysession nohup long_task.sh > /tmp/long_task.log 2>&1 &
+# Run the task detached. With setsid it also survives DESTROY and a daemon
+# shutdown, which kill every other process of the session (nohup included)
+EXEC_ASYNC mysession setsid long_task.sh > /tmp/long_task.log 2>&1 &
 
 # Monitor via log file
 EXEC mysession tail -n 20 /tmp/long_task.log

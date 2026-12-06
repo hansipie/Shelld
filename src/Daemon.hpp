@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <memory>
 #include <atomic>
@@ -46,7 +47,9 @@ namespace shelld
         /// diagnosis until it is destroyed.
         std::shared_ptr<PTYSession> create_session(const std::string &name, std::string &error);
         std::shared_ptr<PTYSession> get_session(const std::string &name);
-        bool destroy_session(const std::string &name);
+        /// Forgets a session and kills its processes. Returns false if there is no
+        /// such session. @p survivors is the result of PTYSession::terminate().
+        bool destroy_session(const std::string &name, std::optional<size_t> &survivors);
         std::vector<std::shared_ptr<PTYSession>> list_sessions();
 
     private:

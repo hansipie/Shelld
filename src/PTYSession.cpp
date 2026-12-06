@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cerrno>
 #include <ctime>
+#include <algorithm>
 #include <stdexcept>
 #include <regex>
 #include <iomanip>
@@ -15,7 +16,9 @@
 #include <fstream>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <signal.h>
 #include <termios.h>
 
@@ -75,6 +78,103 @@ namespace shelld
         // Once the shell is gone, how long its last output is read while a
         // background process keeps writing to the terminal
         constexpr auto EXIT_DRAIN = std::chrono::seconds(1);
+
+        // terminate(): time left to exit after SIGHUP, then after SIGKILL
+        constexpr auto HANGUP_GRACE = std::chrono::seconds(1);
+        constexpr auto KILL_GRACE = std::chrono::seconds(2);
+
+        /// Returns true if a process is alive and belongs to a kernel session, or
+        /// nullopt if we lack the resources to tell
+        std::optional<bool> in_session(pid_t pid, pid_t session_id)
+        {
+            // Plain read(): the process may vanish at any time, and an ifstream
+            // would turn the resulting ESRCH into an exception
+            std::string path = "/proc/" + std::to_string(pid) + "/stat";
+            int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+            {
+                if (errno == EMFILE || errno == ENFILE || errno == ENOMEM)
+                {
+                    return std::nullopt;
+                }
+                // Exited (getsid fails), or unreadable (hidepid=1, program of another user)
+                return getsid(pid) == session_id;
+            }
+            char buf[1024]; // The line is at most ~50 numbers and a 64-byte name
+            ssize_t len = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (len <= 0)
+            {
+                return false;
+            }
+            buf[len] = '\0';
+
+            // "pid (comm) state ppid pgrp session ...": comm may contain anything,
+            // so parse from the last ')'
+            const char *fields = std::strrchr(buf, ')');
+            char state = 0;
+            int session = 0;
+            long threads = 0;
+            if (fields == nullptr ||
+                std::sscanf(
+                    fields + 1,
+                    " %c %*d %*d %d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %ld",
+                    &state, &session, &threads) != 3)
+            {
+                return false;
+            }
+            // The state is the main thread's: it may have exited before the others
+            bool exited = (state == 'Z' || state == 'X') && threads <= 1;
+            return session == session_id && !exited;
+        }
+
+        /// Pids of the live processes of a kernel session, or nullopt if /proc
+        /// cannot be used (out of descriptors, /proc of another pid namespace...).
+        /// With hidepid=2, programs of other users are not listed at all.
+        std::optional<std::vector<pid_t>> session_processes(pid_t session_id)
+        {
+            std::unique_ptr<DIR, int (*)(DIR *)> proc(opendir("/proc"), &closedir);
+            char self[32] = {};
+            if (!proc || readlink("/proc/self", self, sizeof(self) - 1) <= 0 ||
+                std::to_string(getpid()) != self)
+            {
+                return std::nullopt;
+            }
+            std::vector<pid_t> pids;
+            while (const dirent *entry = readdir(proc.get()))
+            {
+                char *end = nullptr;
+                long pid = std::strtol(entry->d_name, &end, 10);
+                if (pid <= 0 || *end != '\0')
+                {
+                    continue;
+                }
+                auto member = in_session(static_cast<pid_t>(pid), session_id);
+                if (!member)
+                {
+                    return std::nullopt;
+                }
+                if (*member)
+                {
+                    pids.push_back(static_cast<pid_t>(pid));
+                }
+            }
+            return pids;
+        }
+
+        /// Reaps a shell, now or, if it has not exited yet (SIGKILL is delayed by
+        /// uninterruptible I/O), when a later session is destroyed
+        void reap_shell(pid_t pid)
+        {
+            static std::mutex mutex;
+            static std::vector<pid_t> unreaped;
+
+            std::lock_guard<std::mutex> lock(mutex);
+            unreaped.push_back(pid);
+            unreaped.erase(std::remove_if(unreaped.begin(), unreaped.end(), [](pid_t shell)
+                                          { return waitpid(shell, nullptr, WNOHANG) != 0; }),
+                           unreaped.end());
+        }
 
         constexpr const char *SHELL_PATH = "/bin/bash";
 
@@ -320,6 +420,7 @@ namespace shelld
             // The daemon ignores SIGPIPE; the shell and its programs must not.
             // Signal masks survive exec, so also unblock everything.
             signal(SIGPIPE, SIG_DFL);
+            signal(SIGHUP, SIG_DFL); // Ignored if the daemon was started with nohup
             sigset_t no_signals;
             sigemptyset(&no_signals);
             sigprocmask(SIG_SETMASK, &no_signals, nullptr);
@@ -403,6 +504,10 @@ namespace shelld
         std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
         std::fprintf(stderr, "'%s' destroying\n", name_.c_str());
 
+        // While the threads still run: the reader drains the terminal and wakes
+        // the EXEC waiters when the shell exits
+        terminate();
+
         // Signal threads to stop
         {
             std::lock_guard<std::mutex> lock(output_mutex_);
@@ -422,35 +527,8 @@ namespace shelld
             scheduler_thread_->join();
         }
 
-        // Terminate bash process
-        if (bash_pid_ > 0)
-        {
-            // SIGHUP, as for a closed terminal: interactive bash ignores SIGTERM,
-            // but exits on SIGHUP and forwards it to its jobs
-            kill(bash_pid_, SIGHUP);
-
-            // Wait up to 1 second for graceful termination
-            int status;
-            for (int i = 0; i < 100; ++i)
-            {
-                pid_t result = waitpid(bash_pid_, &status, WNOHANG);
-                if (result > 0 || (result < 0 && errno == ECHILD))
-                {
-                    // Terminated (ECHILD: already reaped by the SIGCHLD handler)
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-
-            // If still running, force kill
-            if (kill(bash_pid_, 0) == 0)
-            {
-                std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                std::fprintf(stderr, "'%s' force killing bash\n", name_.c_str());
-                kill(bash_pid_, SIGKILL);
-                waitpid(bash_pid_, &status, 0);
-            }
-        }
+        // Release the shell's pid, now that nothing uses it any more
+        reap_shell(bash_pid_);
 
         // Close master fd
         if (master_fd_ >= 0)
@@ -461,6 +539,96 @@ namespace shelld
 
         std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
         std::fprintf(stderr, "'%s' destroyed\n", name_.c_str());
+    }
+
+    std::optional<size_t> PTYSession::count_processes() const
+    {
+        auto pids = session_processes(bash_pid_);
+        return pids ? std::make_optional(pids->size()) : std::nullopt;
+    }
+
+    void PTYSession::signal_session(int signum) const
+    {
+        auto pids = session_processes(bash_pid_);
+        if (!pids)
+        {
+            // At least the shell: its pid is reserved, so this cannot hit another process
+            kill(bash_pid_, signum);
+            return;
+        }
+        for (pid_t pid : *pids)
+        {
+            if (pid == bash_pid_)
+            {
+                kill(pid, signum);
+                continue;
+            }
+            // Any other pid may be reused since the scan: hold the process with a
+            // pidfd, then check again that it is one of ours
+            int fd = static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+            if (fd < 0)
+            {
+                continue; // Exited, or no pidfd (Linux < 5.3): terminate() reports it
+            }
+            // getsid() and not /proc: it resolves the pid in the same namespace
+            if (getsid(pid) == bash_pid_)
+            {
+                syscall(SYS_pidfd_send_signal, fd, signum, nullptr, 0);
+            }
+            close(fd);
+        }
+    }
+
+    std::optional<size_t> PTYSession::terminate()
+    {
+        std::call_once(terminate_once_,
+                       [this]
+                       {
+                           {
+                               std::lock_guard<std::mutex> lock(output_mutex_);
+                               terminating_ = true;
+                               fail_pending(); // Also wakes the EXEC waiters
+                               scheduler_cv_.notify_all();
+                           }
+
+                           // As for a closed terminal. SIGCONT: a stopped process only handles
+                           // SIGHUP once it runs again.
+                           signal_session(SIGHUP);
+                           signal_session(SIGCONT);
+
+                           auto wait_gone = [this](int signum, std::chrono::milliseconds grace)
+                           {
+                               auto deadline = std::chrono::steady_clock::now() + grace;
+                               while (true)
+                               {
+                                   if (signum != 0)
+                                   {
+                                       signal_session(signum);
+                                   }
+                                   // Twice: a process that forks and exits during a scan can
+                                   // hide its child from that scan
+                                   if (count_processes() == 0 && count_processes() == 0)
+                                   {
+                                       return true;
+                                   }
+                                   if (std::chrono::steady_clock::now() >= deadline)
+                                   {
+                                       return false;
+                                   }
+                                   std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                               }
+                           };
+
+                           // SIGKILL is repeated: a process may fork between scan and signal
+                           if (!wait_gone(0, HANGUP_GRACE) && !wait_gone(SIGKILL, KILL_GRACE))
+                           {
+                               survivors_ = count_processes();
+                               std::fprintf(stderr,
+                                            "[WARNING] PTYSession '%s': processes may be left\n",
+                                            name_.c_str());
+                           }
+                       });
+        return survivors_;
     }
 
     void PTYSession::reader_thread_func()
@@ -585,6 +753,10 @@ namespace shelld
                 bool failed = it->second.failed;
                 CommandResult result{std::move(it->second.output), it->second.exit_code};
                 captures_.erase(it);
+                if (failed && terminating_)
+                {
+                    return fail(current_error());
+                }
                 if (failed)
                 {
                     return fail(desync_reason_.empty()
@@ -592,6 +764,13 @@ namespace shelld
                                     : desync_error());
                 }
                 return result;
+            }
+
+            if (terminating_)
+            {
+                remove_pending(id);
+                captures_.erase(id);
+                return fail(current_error());
             }
 
             if (std::chrono::steady_clock::now() >= deadline)
@@ -672,7 +851,8 @@ namespace shelld
                 fail_pending(); // Queued while the session went out of sync or died
                 return;
             }
-            if (busy_marker_ != 0 || pending_.empty() || !shell_running_ || !is_alive())
+            if (busy_marker_ != 0 || pending_.empty() || !shell_running_ || terminating_ ||
+                !is_alive())
             {
                 return; // If the shell is gone, on_shell_exit() fails the queue
             }
@@ -1210,9 +1390,11 @@ namespace shelld
             return false;
         }
 
-        // Use kill with signal 0 to check if process exists (non-destructive)
-        // This doesn't actually send a signal, just checks if we can signal the process
-        return kill(bash_pid_, 0) == 0;
+        // WNOWAIT: look at the exit status without reaping (see the declaration)
+        siginfo_t status{};
+        return waitid(P_PID, static_cast<id_t>(bash_pid_), &status, WEXITED | WNOHANG | WNOWAIT) ==
+                   0 &&
+               status.si_pid == 0;
     }
 
     void PTYSession::wait_exit_handled(std::unique_lock<std::mutex> &lock)
@@ -1236,6 +1418,10 @@ namespace shelld
 
     std::string PTYSession::current_error() const
     {
+        if (terminating_)
+        {
+            return "session is being destroyed";
+        }
         // Refused as soon as the process is gone, even if DEAD is not published yet
         if (exit_handled_ || !is_alive())
         {
@@ -1263,6 +1449,12 @@ namespace shelld
     {
         state(); // Let a shell exit be handled first
 
+        std::optional<size_t> processes;
+        if (auto pids = session_processes(bash_pid_))
+        {
+            processes = pids->size() - std::count(pids->begin(), pids->end(), bash_pid_);
+        }
+
         std::lock_guard<std::mutex> jobs_lock(jobs_mutex_);
         std::lock_guard<std::mutex> output_lock(output_mutex_);
         auto now = std::chrono::steady_clock::now();
@@ -1276,6 +1468,7 @@ namespace shelld
             std::lock_guard<std::mutex> lock(state_mutex_);
             info.cwd = working_directory_;
         }
+        info.processes = processes;
         info.age = ms_since(created_at_);
         info.last_exit_code = last_command_exit_;
         info.queue_depth = pending_.size();

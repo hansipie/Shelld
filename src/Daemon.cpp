@@ -1,5 +1,6 @@
 #include "Daemon.hpp"
 #include "Version.hpp"
+#include <system_error>
 #include <iostream>
 #include <sstream>
 #include <chrono>
@@ -304,6 +305,7 @@ namespace shelld
                 << (info.last_exit_code ? std::to_string(*info.last_exit_code) : "?") << "\n"
                 << "running=" << info.running << "\n"
                 << "queue_depth=" << info.queue_depth << "\n"
+                << "processes=" << (info.processes ? std::to_string(*info.processes) : "?") << "\n"
                 << "jobs_running=" << jobs(JobState::RUNNING) << "\n"
                 << "jobs_completed=" << jobs(JobState::COMPLETED) << "\n"
                 << "jobs_failed=" << jobs(JobState::FAILED) << "\n"
@@ -373,6 +375,24 @@ namespace shelld
             {
                 handler.thread.join();
             }
+        }
+
+        // In parallel: each session may need its whole grace period
+        std::vector<std::thread> terminators;
+        for (const auto &session : list_sessions())
+        {
+            try
+            {
+                terminators.emplace_back([session] { session->terminate(); });
+            }
+            catch (const std::system_error &)
+            {
+                session->terminate(); // No more threads allowed: do it here
+            }
+        }
+        for (auto &terminator : terminators)
+        {
+            terminator.join();
         }
 
         close(wake_pipe_[0]);
@@ -958,8 +978,25 @@ namespace shelld
             std::string name;
             iss >> name;
             std::fprintf(stderr, "[DEBUG] DESTROY command for session name: %s\n", name.c_str());
-            response =
-                destroy_session(name) ? "OK: Session destroyed\n" : "ERROR: Session not found\n";
+            std::optional<size_t> survivors;
+            if (!destroy_session(name, survivors))
+            {
+                response = "ERROR: Session not found\n";
+            }
+            else if (!survivors)
+            {
+                response = "OK: Session destroyed, but its processes could not be listed: some "
+                           "may be left\n";
+            }
+            else if (*survivors > 0)
+            {
+                response = "OK: Session destroyed, but " + std::to_string(*survivors) +
+                           " process(es) could not be killed\n";
+            }
+            else
+            {
+                response = "OK: Session destroyed\n";
+            }
         }
         else if (action == "VERSION")
         {
@@ -991,7 +1028,7 @@ namespace shelld
                 "  SCREEN <name>              - Show what the session's terminal displays\n"
                 "  INTERRUPT <name>           - Ctrl+C to the running command\n"
                 "  SETENV <name> <k> <v>      - Set environment variable\n"
-                "  DESTROY <name>             - Destroy a session\n"
+                "  DESTROY <name>             - Destroy a session and kill all its processes\n"
                 "  VERSION                    - Show shelld and libghostty-vt versions\n"
                 "  HELP                       - Show this help message\n"
                 "  EXIT                       - Stop the daemon\n";
@@ -1064,10 +1101,23 @@ namespace shelld
         return nullptr;
     }
 
-    bool Daemon::destroy_session(const std::string &name)
+    bool Daemon::destroy_session(const std::string &name, std::optional<size_t> &survivors)
     {
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
-        return sessions_.erase(name) > 0;
+        std::shared_ptr<PTYSession> session;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            auto it = sessions_.find(name);
+            if (it == sessions_.end())
+            {
+                return false;
+            }
+            session = std::move(it->second);
+            sessions_.erase(it);
+        }
+        // Explicit: other requests may still hold the session, so dropping our
+        // reference does not necessarily destroy it
+        survivors = session->terminate();
+        return true;
     }
 
     std::vector<std::shared_ptr<PTYSession>> Daemon::list_sessions()
