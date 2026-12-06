@@ -326,6 +326,7 @@ Each command's output is captured as the text the terminal would show for it. Ou
 - **No interactive stdin**: Shelld cannot answer prompts yet.
 - **Cancellation and timeouts**: a queued job is removed before it runs. The running command gets SIGINT (its foreground process group, like Ctrl+C), then SIGTERM after 3 s and SIGKILL after 6 s if it is still running. `INTERRUPT` sends SIGINT to the whole session process group.
 - **`PROMPT_COMMAND`** is read-only inside sessions: Shelld uses it to detect the end of each command.
+- **Lost end of command**: when a command never lets bash report its end (an unclosed quote, a nested shell), it is released after the 9 s escalation and an empty probe command is sent; the session goes on once the probe comes back. If it does not (nested shell), or if a command replaced bash with `exec`, the session is **out of sync**: every command gets `ERROR: ... session is out of sync (...)`, and the session must be destroyed and recreated. The probe line can reach the stdin of the program that keeps the terminal.
 - **Output memory**: each command keeps about 16 MiB of scrollback; the oldest lines are dropped beyond that. Job output stays in RAM until cleanup.
 - **Job persistence**: jobs are lost when the daemon restarts.
 - **Concurrency**: at most 10 concurrent client connections.

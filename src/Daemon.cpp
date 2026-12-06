@@ -881,7 +881,7 @@ namespace shelld
                     session->set_env(key, value);
                     response = "OK: Environment variable set\n";
                 }
-                catch (const std::invalid_argument &e)
+                catch (const std::exception &e)
                 {
                     response = "ERROR: " + std::string(e.what()) + "\n";
                 }
