@@ -4,11 +4,13 @@ A persistent shell daemon written in C++17. Shelld maintains shell sessions that
 
 Current version: 3.0.0
 
+**Shelld is a persistent command session, not a persistent terminal.** You send complete, non-interactive commands; the context (directory, environment, functions) persists, and each command returns its output and exit code. You can look at the screen (`SCREEN`) and interrupt a program (`INTERRUPT`), but not type into it: there is no way to answer a `sudo` password or a `[y/N]` prompt, or to drive a REPL, gdb or vim. This is a design choice, not a missing feature: input typed into a program would mix with the command queue and make the end of commands unreliable. To drive interactive programs, use a terminal multiplexer such as tmux.
+
 ## Features
 
 - **Persistent sessions**: Maintains context (environment variables, current directory) between commands
 - **Multiple sessions**: Several independent shells running in parallel
-- **PTY support**: Compatible with interactive and full-screen programs (vim, less, top, etc.)
+- **PTY support**: Programs run in a real terminal; full-screen ones (top, less, etc.) can be observed, not driven
 - **Terminal emulation**: Output is rendered by a real VT emulator (libghostty-vt), so carriage-return progress bars, colors and line erases come out as a terminal would show them
 - **Screen snapshots**: Read the current screen of a session, including full-screen programs, with `SCREEN`
 - **Async job execution**: Run long-duration commands without blocking
@@ -58,8 +60,8 @@ Current version: 3.0.0
 - **Automation**: Execute scripts/commands from other applications
 - **CI/CD Integration**: Entry point for automation pipelines
 - **Remote execution**: Execute commands remotely via API
-- **IDE/Editors**: Backend for integrated terminals
-- **AI agents**: Drive a shell and read back what a full-screen program displays
+- **IDE/Editors**: Run builds, tests and tools in a persistent context
+- **AI agents**: Run commands in a persistent shell and read back what a full-screen program displays
 
 ## Installation
 
@@ -362,14 +364,14 @@ Each command's output is captured as the text the terminal would show for it. Ou
 - **EXEC**: 30-second hard timeout (including time queued behind other commands), blocks the caller; the command is interrupted when it expires. Use `EXEC_ASYNC` for longer commands.
 - **One command at a time per session**: later commands wait for the current one. Use several sessions to run things in parallel.
 - **Single-line requests**: a request is one line (at most 64 KiB, sent within 10 s); multi-line requests are rejected, so write the commands to a script file and run it.
-- **No interactive stdin**: Shelld cannot answer prompts yet.
+- **No interactive stdin**: Shelld cannot answer prompts, by design (see the introduction). Use non-interactive options (`apt-get -y`, `sudo -n`, `git --no-pager`) or redirect the input (`cmd < answers.txt`).
 - **Cancellation and timeouts**: a queued job is removed before it runs. The running command gets SIGINT (its foreground process group, like Ctrl+C), then SIGTERM after 3 s and SIGKILL after 6 s if it is still running. `INTERRUPT` sends SIGINT to the whole session process group.
 - **`PROMPT_COMMAND`** is read-only inside sessions: Shelld uses it to detect the end of each command.
 - **Lost end of command**: when a command never lets bash report its end (an unclosed quote, a nested shell), it is released after the 9 s escalation and an empty probe command is sent; the session goes on once the probe comes back. If it does not (nested shell), or if a command replaced bash with `exec`, the session is **out of sync**: every command gets `ERROR: ... session is out of sync (...)`, and the session must be destroyed and recreated. The probe line can reach the stdin of the program that keeps the terminal.
 - **Output memory**: each command keeps about 16 MiB of scrollback; the oldest lines are dropped beyond that. Job output stays in RAM until cleanup.
 - **Job persistence**: jobs are lost when the daemon restarts.
 - **Concurrency**: at most 10 concurrent client connections.
-- **Fixed geometry**: sessions start at 120x40 and no protocol command resizes them yet.
+- **Fixed geometry**: sessions start at 120x40 and no protocol command resizes them, by design.
 
 ## Security
 

@@ -353,10 +353,12 @@ Notes:
 
 ## Next Steps
 
+Sending keys (`SEND_KEYS`) and resizing (`RESIZE`) are excluded on purpose, although
+the library supports them: Shelld is a persistent command session, not a persistent
+terminal (see the [README](../README.md)).
+
 | Idea | libghostty-vt support | Benefit |
 |------|----------------------|---------|
-| `SEND_KEYS <session> <keys>` | Key encoder API (`ghostty/vt/key/encoder.h`) | Answer prompts, quit `less`/`vim`, real interactive stdin |
-| `RESIZE <session> <cols> <rows>` | `ghostty_terminal_resize` (already wrapped) | Match the client's screen |
 | `SCREEN <session> vt` / `html` | Formatter `GHOSTTY_FORMATTER_FORMAT_VT` / `_HTML` | Replay the exact screen with colors on reattach |
 | `SCREEN <session> full` | Formatter without selection | Include scrollback |
 | Title and progress reporting | `TITLE_CHANGED`, `PROGRESS_REPORT` callbacks | Expose OSC 0/2 titles and OSC 9;4 progress in `JOB_STATUS` |
