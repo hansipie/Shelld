@@ -37,14 +37,23 @@ namespace shelld
         enum class ReadStatus
         {
             OK,
-            CLOSED,    // Peer closed before sending anything
-            TOO_LARGE, // No newline within MAX_REQUEST_BYTES
-            TIMEOUT,   // Request incomplete when the deadline passed
+            CLOSED,     // Peer closed before sending anything
+            TOO_LARGE,  // No newline within MAX_REQUEST_BYTES
+            TIMEOUT,    // Request incomplete when the deadline passed
+            MULTI_LINE, // Something other than whitespace follows the first line
             ERROR
         };
 
+        /// True if text holds something other than whitespace from position from
+        bool has_content(const std::string &text, size_t from)
+        {
+            return text.find_first_not_of(" \t\r\n", from) != std::string::npos;
+        }
+
         /// Reads one request line (up to the first '\n', or EOF) from a
-        /// non-blocking socket. Bytes after the first newline are ignored.
+        /// non-blocking socket. A request is a single line: if non-whitespace
+        /// bytes already follow the first newline (sent with the request), it is
+        /// rejected instead of silently running only its first line.
         ReadStatus read_request(int fd, std::string &request)
         {
             const auto deadline = Clock::now() + REQUEST_TIMEOUT;
@@ -59,6 +68,29 @@ namespace shelld
                     if (newline > MAX_REQUEST_BYTES)
                     {
                         return ReadStatus::TOO_LARGE;
+                    }
+                    // Look at what the client sent along with the first line,
+                    // without waiting: a client may keep its end open.
+                    while (!has_content(buffer, newline + 1) &&
+                           buffer.size() <= 2 * MAX_REQUEST_BYTES)
+                    {
+                        ssize_t n = read(fd, chunk, sizeof(chunk));
+                        if (n > 0)
+                        {
+                            buffer.append(chunk, static_cast<size_t>(n));
+                        }
+                        else if (n < 0 && errno == EINTR)
+                        {
+                            continue;
+                        }
+                        else
+                        {
+                            break; // EOF, nothing available yet, or error
+                        }
+                    }
+                    if (has_content(buffer, newline + 1))
+                    {
+                        return ReadStatus::MULTI_LINE;
                     }
                     request = buffer.substr(0, newline);
                     return ReadStatus::OK;
@@ -424,6 +456,10 @@ namespace shelld
             break;
         case ReadStatus::TIMEOUT:
             response = "ERROR: Request incomplete (no newline received in time)\n";
+            break;
+        case ReadStatus::MULTI_LINE:
+            response = "ERROR: Multi-line requests are not supported (one request = one "
+                       "line); write the commands to a script file and run it\n";
             break;
         case ReadStatus::CLOSED:
         case ReadStatus::ERROR:

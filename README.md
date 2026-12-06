@@ -310,7 +310,7 @@ Each command's output is captured as the text the terminal would show for it. Ou
 
 - **EXEC**: 30-second hard timeout (including time queued behind other commands), blocks the caller; the command is interrupted when it expires. Use `EXEC_ASYNC` for longer commands.
 - **One command at a time per session**: later commands wait for the current one. Use several sessions to run things in parallel.
-- **Single-line requests**: the daemon reads only the first line of a request (at most 64 KiB, sent within 10 s), so multi-line commands are truncated.
+- **Single-line requests**: a request is one line (at most 64 KiB, sent within 10 s); multi-line requests are rejected, so write the commands to a script file and run it.
 - **No interactive stdin**: Shelld cannot answer prompts yet.
 - **Cancellation and timeouts**: a queued job is removed before it runs. The running command gets SIGINT (its foreground process group, like Ctrl+C), then SIGTERM after 3 s and SIGKILL after 6 s if it is still running. `INTERRUPT` sends SIGINT to the whole session process group.
 - **`PROMPT_COMMAND`** is read-only inside sessions: Shelld uses it to detect the end of each command.

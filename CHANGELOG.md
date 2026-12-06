@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shell died).
 - `docs/ProcessExecution.md` is rewritten in English and describes the PTY
   design instead of presenting `popen` as the current approach.
+- A request with more than one line is rejected with `ERROR: Multi-line
+  requests are not supported ...` instead of silently running its first line
+  only (#4). Trailing blank lines are still accepted. `shelld-cli` refuses
+  commands containing a newline.
 - `INTERRUPT` with no command running answers `OK: No command running` and
   signals nothing.
 

@@ -59,6 +59,11 @@ namespace
             throw std::runtime_error("request too long (max " + std::to_string(kMaxRequest - 1) +
                                      " bytes)");
         }
+        if (line.find('\n') != std::string::npos)
+        {
+            throw std::runtime_error("multi-line commands are not supported (one request = one "
+                                     "line); write them to a script file and run it");
+        }
 
         Fd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
         if (fd.get() < 0)
