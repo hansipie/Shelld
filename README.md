@@ -98,7 +98,7 @@ Pass `-S` and `-B` explicitly: a stale in-source `src/CMakeCache.txt` makes a pl
 # Daemon listening...
 
 ./build/shelld /tmp/custom.sock   # custom socket path
-./build/shelld --legacy-replies   # EXEC/JOB_OUTPUT without the reply header (pre-3.0, deprecated)
+./build/shelld --legacy-replies   # EXEC/JOB_OUTPUT without the reply header (pre-3.0, to be removed in 4.0.0)
 ```
 
 Check the installed version:

@@ -130,7 +130,7 @@ src/
   `OK [state=S] exit_code=<N|?> bytes=<B>` (`state=` for JOB_OUTPUT), then exactly
   B bytes of output (a non-empty output always ends with `\n`). `ERROR: ...`
   only appears in header position. `shelld --legacy-replies` restores the bare
-  pre-3.0 output (deprecated, to be removed in the next release)
+  pre-3.0 output (deprecated, to be removed in 4.0.0, #24)
 
 ### Command Queue
 - Every command (EXEC, EXEC_ASYNC, SETENV's `export`) goes through a per-session
