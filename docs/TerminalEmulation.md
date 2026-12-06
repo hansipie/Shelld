@@ -340,8 +340,8 @@ Notes:
 - **Programs that ignore SIGINT** (`less`, some TUIs) are only stopped by the
   SIGTERM (after 3 s) or SIGKILL (after 6 s) that follow `JOB_CANCEL`. Later
   commands wait in the queue meanwhile instead of being read as keystrokes.
-- **Single-line requests**: the Daemon reads only the first line of a request,
-  so multi-line commands are truncated.
+- **Single-line requests**: multi-line requests are rejected; write the
+  commands to a script file and run it.
 - **Capture size**: output beyond the capture scrollback (~16 MiB, page-granular)
   drops the oldest lines.
 - **Fixed geometry**: sessions start at 120x40 and no protocol command resizes

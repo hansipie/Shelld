@@ -115,8 +115,9 @@ src/
   shut down so their handlers return
 
 ### Client Requests
-- One request = one line, read until `\n` (or EOF); bytes after the first newline
-  are discarded. Max 64 KiB, must arrive within 10s, else an `ERROR:` response
+- One request = one line, read until `\n` (or EOF). A request whose first newline
+  is followed by non-whitespace bytes (already received) is rejected with an
+  `ERROR:`. Max 64 KiB, must arrive within 10s, else an `ERROR:` response
 - Responses are written in full (non-blocking socket, 30s deadline), then `SHUT_WR`
 
 ### Command Queue
@@ -198,8 +199,8 @@ Auto-cleanup after 1 hour. Default timeout: 10 minutes.
   same session (use several sessions for parallelism)
 - **No interactive stdin**: Cannot respond to prompts; a program ignoring SIGINT
   (e.g. `less`) is only stopped by the SIGTERM/SIGKILL escalation (3-6s)
-- **Single-line requests**: the Daemon only reads the first line of a request,
-  so multi-line commands are truncated
+- **Single-line requests**: multi-line requests are rejected; write the
+  commands to a script file and run it
 - **PROMPT_COMMAND** is read-only in sessions (it carries the end marker);
   `exec`-ing another shell breaks markers until the 9s release
 - **Shutdown** waits for in-flight EXEC requests (at most their 30s timeout)
