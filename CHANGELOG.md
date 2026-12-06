@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `LIST` shows the state of each session: `  - <name> ALIVE`, `DESYNC` or `DEAD`
+  (#7). A dead session keeps its jobs and last screen until `DESTROY`, and
+  `CREATE` on its name fails with an error that says so. `SETENV` on a dead
+  session is an error instead of a silent no-op.
 - **Breaking (protocol, version 3.0.0):** `EXEC` and `JOB_OUTPUT` replies are
   framed (#5). A header line `OK exit_code=<N|?> bytes=<B>` (`JOB_OUTPUT`:
   `OK state=<STATE> exit_code=<N|?> bytes=<B>`) is followed by exactly `B`

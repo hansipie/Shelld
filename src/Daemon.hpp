@@ -41,10 +41,13 @@ namespace shelld
         int stop_notify_fd() const { return wake_pipe_[1]; }
 
         // Session management
-        std::shared_ptr<PTYSession> create_session(const std::string &name);
+        /// Returns nullptr on failure, with the reason in @p error. The name of a
+        /// DEAD or DESYNC session is not reused: it keeps its jobs and screen for
+        /// diagnosis until it is destroyed.
+        std::shared_ptr<PTYSession> create_session(const std::string &name, std::string &error);
         std::shared_ptr<PTYSession> get_session(const std::string &name);
         bool destroy_session(const std::string &name);
-        std::vector<std::string> list_sessions();
+        std::vector<std::shared_ptr<PTYSession>> list_sessions();
 
     private:
         /// One client connection and the thread serving it

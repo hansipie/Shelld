@@ -72,6 +72,10 @@ namespace shelld
         // was released without its end marker
         constexpr auto PROBE_TIMEOUT = std::chrono::seconds(5);
 
+        // Once the shell is gone, how long its last output is read while a
+        // background process keeps writing to the terminal
+        constexpr auto EXIT_DRAIN = std::chrono::seconds(1);
+
         constexpr const char *SHELL_PATH = "/bin/bash";
 
         /// Executable of a running process, without the " (deleted)" suffix the
@@ -160,6 +164,20 @@ namespace shelld
         oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S") << '.' << std::setfill('0')
             << std::setw(3) << ms.count();
         return oss.str();
+    }
+
+    const char *session_state_name(SessionState state)
+    {
+        switch (state)
+        {
+        case SessionState::ALIVE:
+            return "ALIVE";
+        case SessionState::DESYNC:
+            return "DESYNC";
+        case SessionState::DEAD:
+            return "DEAD";
+        }
+        return "UNKNOWN";
     }
 
     PTYSession::PTYSession(const std::string &name) : name_(name)
@@ -448,9 +466,22 @@ namespace shelld
     void PTYSession::reader_thread_func()
     {
         char buffer[4096];
+        std::optional<std::chrono::steady_clock::time_point> exit_seen;
 
-        while (!stopping_ && shell_running_)
+        while (!stopping_)
         {
+            // Background processes can keep the PTY open after bash exits, so EOF
+            // may never come. Only this thread declares the exit, once everything
+            // the shell wrote has been read.
+            if (!exit_seen && !is_alive())
+            {
+                exit_seen = std::chrono::steady_clock::now();
+            }
+            if (exit_seen && std::chrono::steady_clock::now() - *exit_seen >= EXIT_DRAIN)
+            {
+                break;
+            }
+
             fd_set read_fds;
             FD_ZERO(&read_fds);
             FD_SET(master_fd_, &read_fds);
@@ -471,6 +502,11 @@ namespace shelld
                 std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
                 std::fprintf(stderr, "'%s' select error: %s\n", name_.c_str(), strerror(errno));
                 break;
+            }
+
+            if (select_result == 0 && exit_seen)
+            {
+                break; // Drained
             }
 
             if (select_result > 0 && FD_ISSET(master_fd_, &read_fds))
@@ -500,7 +536,7 @@ namespace shelld
             }
         }
 
-        // Left the loop without being asked to: the shell is gone (EIO/EOF)
+        // Left the loop without being asked to: the shell is gone
         if (!stopping_ && shell_running_.exchange(false))
         {
             on_shell_exit();
@@ -518,16 +554,10 @@ namespace shelld
             return std::nullopt;
         };
 
-        if (!shell_running_ || !is_alive())
+        std::string unavailable = unavailable_error();
+        if (!unavailable.empty())
         {
-            return fail("session shell is not running");
-        }
-        {
-            std::lock_guard<std::mutex> lock(output_mutex_);
-            if (!desync_reason_.empty())
-            {
-                return fail(desync_error());
-            }
+            return fail(unavailable);
         }
 
         uint64_t id = ++marker_counter_;
@@ -579,14 +609,8 @@ namespace shelld
                             "commands");
             }
 
-            if (!shell_running_ || !is_alive())
-            {
-                std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
-                std::fprintf(stderr, "'%s' bash died during execution\n", name_.c_str());
-                captures_.erase(id);
-                return fail("session shell died during execution");
-            }
-
+            // If the shell exits, on_shell_exit() or dispatch_next() finishes the
+            // capture as failed
             output_cv_.wait_for(lock, std::chrono::milliseconds(100));
         }
     }
@@ -616,13 +640,16 @@ namespace shelld
         return true;
     }
 
-    void PTYSession::enqueue_command(uint64_t marker_id, const std::string &command)
+    std::string PTYSession::enqueue_command(uint64_t marker_id, const std::string &command)
     {
+        std::string error;
         {
             std::lock_guard<std::mutex> lock(output_mutex_);
+            error = current_error();
             pending_.push_back(PendingCommand{marker_id, command});
         }
         dispatch_next();
+        return error;
     }
 
     void PTYSession::dispatch_next()
@@ -630,14 +657,14 @@ namespace shelld
         PendingCommand next;
         {
             std::lock_guard<std::mutex> lock(output_mutex_);
-            if (!desync_reason_.empty())
+            if (!desync_reason_.empty() || exit_handled_)
             {
-                fail_pending(); // Queued while the session went out of sync
+                fail_pending(); // Queued while the session went out of sync or died
                 return;
             }
-            if (busy_marker_ != 0 || pending_.empty() || !shell_running_)
+            if (busy_marker_ != 0 || pending_.empty() || !shell_running_ || !is_alive())
             {
-                return;
+                return; // If the shell is gone, on_shell_exit() fails the queue
             }
             next = std::move(pending_.front());
             pending_.pop_front();
@@ -893,6 +920,7 @@ namespace shelld
             job.end_time = now;
             job.output_ready = true;
         }
+        exit_handled_ = true;
 
         output_cv_.notify_all();
         scheduler_cv_.notify_all();
@@ -1110,6 +1138,12 @@ namespace shelld
             throw std::invalid_argument("Invalid environment variable name: " + key);
         }
 
+        std::string unavailable = unavailable_error();
+        if (!unavailable.empty())
+        {
+            throw std::runtime_error(unavailable);
+        }
+
         // Store in our map
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1118,17 +1152,12 @@ namespace shelld
 
         // Queue the export like any command (no capture: its output is dropped),
         // so it never reaches the stdin of a program that is still running
-        if (shell_running_)
-        {
-            {
-                std::lock_guard<std::mutex> lock(output_mutex_);
-                if (!desync_reason_.empty())
-                {
-                    throw std::runtime_error(desync_error());
-                }
-            }
-            std::string safe_value = escape_shell_single_quotes(value);
+        std::string safe_value = escape_shell_single_quotes(value);
+        std::string error =
             enqueue_command(++marker_counter_, "export " + key + "='" + safe_value + "'");
+        if (!error.empty())
+        {
+            throw std::runtime_error(error);
         }
     }
 
@@ -1171,20 +1200,58 @@ namespace shelld
         return kill(bash_pid_, 0) == 0;
     }
 
+    void PTYSession::wait_exit_handled(std::unique_lock<std::mutex> &lock)
+    {
+        // The reader always gets there: within its 100ms poll, or after EXIT_DRAIN
+        // if a background process keeps writing
+        if (!is_alive())
+        {
+            output_cv_.wait(lock, [this] { return exit_handled_; });
+        }
+    }
+
+    SessionState PTYSession::current_state() const
+    {
+        if (exit_handled_)
+        {
+            return SessionState::DEAD;
+        }
+        return desync_reason_.empty() ? SessionState::ALIVE : SessionState::DESYNC;
+    }
+
+    std::string PTYSession::current_error() const
+    {
+        // Refused as soon as the process is gone, even if DEAD is not published yet
+        if (exit_handled_ || !is_alive())
+        {
+            return "session is dead (its shell exited): it accepts no more commands, "
+                   "destroy and recreate it";
+        }
+        return desync_reason_.empty() ? std::string() : desync_error();
+    }
+
+    SessionState PTYSession::state()
+    {
+        std::unique_lock<std::mutex> lock(output_mutex_);
+        wait_exit_handled(lock);
+        return current_state();
+    }
+
+    std::string PTYSession::unavailable_error()
+    {
+        std::unique_lock<std::mutex> lock(output_mutex_);
+        wait_exit_handled(lock);
+        return current_error();
+    }
+
     // Async job execution API implementation
 
     uint64_t PTYSession::start_job(const std::string &command, std::chrono::milliseconds timeout)
     {
-        if (!shell_running_ || !is_alive())
+        std::string unavailable = unavailable_error();
+        if (!unavailable.empty())
         {
-            throw std::runtime_error("Session not alive");
-        }
-        {
-            std::lock_guard<std::mutex> lock(output_mutex_);
-            if (!desync_reason_.empty())
-            {
-                throw std::runtime_error(desync_error());
-            }
+            throw std::runtime_error(unavailable);
         }
 
         // Generate unique job ID and capture marker
@@ -1204,8 +1271,15 @@ namespace shelld
         // Register job and its capture before any output can arrive
         {
             std::lock_guard<std::mutex> jobs_lock(jobs_mutex_);
-            jobs_[job_id] = job;
             std::lock_guard<std::mutex> output_lock(output_mutex_);
+            // Checked again under the locks on_shell_exit() takes: it either
+            // finalizes this job or the job is refused
+            unavailable = current_error();
+            if (!unavailable.empty())
+            {
+                throw std::runtime_error(unavailable);
+            }
+            jobs_[job_id] = job;
             captures_[marker_id] = Capture{};
         }
 
@@ -1402,14 +1476,12 @@ namespace shelld
                 {
                     break;
                 }
+                if (exit_handled_)
+                {
+                    break; // Every job is final, and no other one is accepted
+                }
                 escalate_termination();
                 check_sync();
-            }
-
-            // Bash exited but something keeps the PTY open: no EOF for the reader
-            if (shell_running_ && !is_alive() && shell_running_.exchange(false))
-            {
-                on_shell_exit();
             }
 
             dispatch_next();
@@ -1425,7 +1497,15 @@ namespace shelld
                 }
             }
 
-            // Auto-cleanup jobs completed more than 1 hour ago
+            // Auto-cleanup jobs completed more than 1 hour ago. A DESYNC or DEAD
+            // session keeps them for diagnosis until it is destroyed.
+            {
+                std::lock_guard<std::mutex> output_lock(output_mutex_);
+                if (current_state() != SessionState::ALIVE)
+                {
+                    continue;
+                }
+            }
             auto now = std::chrono::steady_clock::now();
             for (auto it = jobs_.begin(); it != jobs_.end();)
             {
@@ -1485,7 +1565,7 @@ namespace shelld
             return;
         }
         auto elapsed = std::chrono::steady_clock::now() - *cap->second.dispatched_at;
-        if (elapsed >= job.timeout)
+        if (elapsed >= job.timeout && is_alive()) // else on_shell_exit() finalizes it
         {
             // Stop the command, not just its bookkeeping
             if (busy_marker_ == job.marker_id)

@@ -176,7 +176,7 @@ shc EXEC dev cd /path/to/project   # OK exit_code=0 bytes=0
 shc EXEC dev 'git status --short'  # OK exit_code=0 bytes=<B>, then <B> bytes of output
 shc SETENV dev MODE debug          # the variable stays in the session
 shc EXEC dev 'echo $MODE; pwd'     # cwd and env persist from one command to the next
-shc LIST                           # Sessions: - dev
+shc LIST                           # Sessions: - dev ALIVE
 shc DESTROY dev
 ```
 
@@ -205,7 +205,8 @@ shc JOB_CLEANUP dev 1                # frees the job's memory
 - **States**: `RUNNING` (queued or executing), then `COMPLETED`, `FAILED`
   (non-zero exit code, or the shell exited), `TIMEOUT` (10 minutes of execution
   by default; the command is interrupted) or `CANCELLED`.
-- **Cleanup**: finished jobs are removed automatically after one hour.
+- **Cleanup**: finished jobs are removed automatically after one hour, except in
+  a `DESYNC` or `DEAD` session, which keeps them until `DESTROY`.
 
 Waiting for a job in a script:
 
@@ -253,11 +254,21 @@ Simple text-based protocol over Unix socket:
 | Command | Description |
 |---------|-------------|
 | `CREATE <name>` | Create a new session |
-| `LIST` | List all active sessions |
+| `LIST` | List sessions with their state: `  - <name> <ALIVE\|DESYNC\|DEAD>` |
 | `DESTROY <name>` | Destroy a session |
 | `HELP` | Show available commands |
 | `VERSION` | Show shelld and libghostty-vt versions |
 | `EXIT` | Stop the daemon |
+
+**Session States**:
+- `ALIVE`: the session accepts commands
+- `DESYNC`: the shell no longer reports the end of commands (see [Limitations](#limitations)); commands are refused
+- `DEAD`: the shell exited (`exit`, crash, signal); commands are refused
+
+`DESYNC` and `DEAD` are final. The session keeps its jobs and its last screen for
+diagnosis (`JOB_OUTPUT`, `SCREEN`) until `DESTROY`, and `CREATE` refuses to reuse
+its name before that. The shell is never respawned automatically: its working
+directory, environment and functions would be silently lost.
 
 #### Synchronous Execution
 | Command | Description |
