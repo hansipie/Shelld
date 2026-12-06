@@ -26,8 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shell died).
 - `docs/ProcessExecution.md` is rewritten in English and describes the PTY
   design instead of presenting `popen` as the current approach.
+- `INTERRUPT` with no command running answers `OK: No command running` and
+  signals nothing.
 
 ### Fixed
+
+- `INTERRUPT` stops the running command. It signalled bash's process group,
+  which does not contain the command under job control (#3).
+- Interrupting, cancelling or timing out a command that runs in bash itself
+  (e.g. a builtin loop) no longer kills the session's background jobs
+  (`cmd &`).
 
 - `JOB_STATUS`, `JOB_OUTPUT`, `JOB_CANCEL` and `JOB_CLEANUP` without a valid
   job id return `ERROR: Usage: ...` instead of acting on an unset id.

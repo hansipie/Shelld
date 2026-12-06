@@ -20,7 +20,7 @@ fi
 SESSION_NAME=$(generate_session_name)
 
 # Test HELP command
-echo -e "${BLUE}[Test 1/8]${NC} Testing HELP command..."
+echo -e "${BLUE}[Test 1/9]${NC} Testing HELP command..."
 output=$(send_command "HELP")
 assert_contains "$output" "CREATE" "HELP should list CREATE command"
 assert_contains "$output" "LIST" "HELP should list LIST command"
@@ -29,37 +29,37 @@ assert_contains "$output" "DESTROY" "HELP should list DESTROY command"
 echo ""
 
 # Test CREATE command
-echo -e "${BLUE}[Test 2/8]${NC} Testing CREATE command..."
+echo -e "${BLUE}[Test 2/9]${NC} Testing CREATE command..."
 output=$(send_command "CREATE $SESSION_NAME")
 assert_contains "$output" "OK" "CREATE should return OK"
 echo ""
 
 # Test CREATE with invalid name (invalid character)
-echo -e "${BLUE}[Test 3/8]${NC} Testing CREATE with invalid session name..."
+echo -e "${BLUE}[Test 3/9]${NC} Testing CREATE with invalid session name..."
 output=$(send_command "CREATE invalid!name")
 assert_contains "$output" "ERROR" "CREATE with invalid name should return ERROR"
 echo ""
 
 # Test LIST command
-echo -e "${BLUE}[Test 4/8]${NC} Testing LIST command..."
+echo -e "${BLUE}[Test 4/9]${NC} Testing LIST command..."
 output=$(send_command "LIST")
 assert_contains "$output" "$SESSION_NAME" "LIST should show created session"
 echo ""
 
 # Test CREATE duplicate session
-echo -e "${BLUE}[Test 5/8]${NC} Testing CREATE with duplicate session name..."
+echo -e "${BLUE}[Test 5/9]${NC} Testing CREATE with duplicate session name..."
 output=$(send_command "CREATE $SESSION_NAME")
 assert_contains "$output" "ERROR" "CREATE duplicate session should return ERROR"
 echo ""
 
 # Test EXEC on non-existent session
-echo -e "${BLUE}[Test 6/8]${NC} Testing EXEC on non-existent session..."
+echo -e "${BLUE}[Test 6/9]${NC} Testing EXEC on non-existent session..."
 output=$(send_command "EXEC nonexistent_session pwd")
 assert_contains "$output" "ERROR" "EXEC on non-existent session should return ERROR"
 echo ""
 
 # Test job commands without a job id (regression: JOB_CANCEL <session> used an unset id)
-echo -e "${BLUE}[Test 7/8]${NC} Testing job commands without a job id..."
+echo -e "${BLUE}[Test 7/9]${NC} Testing job commands without a job id..."
 for cmd in JOB_STATUS JOB_OUTPUT JOB_CANCEL JOB_CLEANUP; do
     output=$(send_command "$cmd $SESSION_NAME")
     assert_contains "$output" "Usage: $cmd" "$cmd without a job id should return a usage error"
@@ -68,8 +68,27 @@ output=$(send_command "JOB_CANCEL $SESSION_NAME abc")
 assert_contains "$output" "Usage: JOB_CANCEL" "JOB_CANCEL with a non-numeric job id should return a usage error"
 echo ""
 
+# Test INTERRUPT (regression #3: SIGINT went to bash's process group and missed
+# the running command, which job control puts in its own group)
+echo -e "${BLUE}[Test 8/9]${NC} Testing INTERRUPT..."
+output=$(send_command "INTERRUPT $SESSION_NAME")
+assert_contains "$output" "No command running" "INTERRUPT with nothing running should signal nothing"
+send_command "EXEC $SESSION_NAME sleep 600 &" >/dev/null
+output=$(send_command "EXEC_ASYNC $SESSION_NAME sleep 30")
+job_id=$(echo "$output" | grep -o '[0-9]\+')
+sleep 1
+output=$(send_command "INTERRUPT $SESSION_NAME")
+assert_contains "$output" "Signal sent" "INTERRUPT should signal the running command"
+sleep 1
+output=$(send_command "JOB_STATUS $SESSION_NAME $job_id")
+assert_contains "$output" "exit_code=130" "INTERRUPT should stop the running command"
+output=$(send_command "EXEC $SESSION_NAME jobs")
+assert_contains "$output" "sleep 600" "INTERRUPT should leave background jobs alone"
+send_command "EXEC $SESSION_NAME kill %1" >/dev/null
+echo ""
+
 # Test DESTROY command
-echo -e "${BLUE}[Test 8/8]${NC} Testing DESTROY command..."
+echo -e "${BLUE}[Test 9/9]${NC} Testing DESTROY command..."
 output=$(send_command "DESTROY $SESSION_NAME")
 assert_contains "$output" "OK" "DESTROY should return OK"
 

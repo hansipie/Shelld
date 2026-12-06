@@ -215,7 +215,7 @@ shc EXEC_ASYNC dev top
 shc SCREEN dev
 # # screen=alternate cols=120 rows=40 cursor=0,0
 # ...visible rows...
-shc INTERRUPT dev                    # Ctrl+C for the whole session
+shc INTERRUPT dev                    # Ctrl+C to the running command
 ```
 
 `screen=alternate` means a full-screen program is active.
@@ -252,7 +252,7 @@ Simple text-based protocol over Unix socket:
 |---------|-------------|
 | `EXEC <name> <cmd>` | Execute command (blocks, 30s timeout) |
 | `SCREEN <name>` | Show the visible screen of the session terminal (see below) |
-| `INTERRUPT <name>` | Send SIGINT (Ctrl+C) to the whole session process group |
+| `INTERRUPT <name>` | Send SIGINT (Ctrl+C) to the running command; background jobs are left alone |
 | `SETENV <name> <key> <value>` | Set environment variable |
 
 #### Asynchronous Execution
