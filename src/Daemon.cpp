@@ -259,6 +259,59 @@ namespace shelld
             return "UNKNOWN";
         }
 
+        /// Escapes a value so that it fits on one line: a path may contain any
+        /// byte but NUL. Backslash becomes \\, control characters \xNN.
+        std::string escape_value(const std::string &value)
+        {
+            std::string out;
+            for (char c : value)
+            {
+                auto byte = static_cast<unsigned char>(c);
+                if (c == '\\')
+                {
+                    out += "\\\\";
+                }
+                else if (byte < 0x20 || byte == 0x7f)
+                {
+                    char buf[5];
+                    std::snprintf(buf, sizeof(buf), "\\x%02x", byte);
+                    out += buf;
+                }
+                else
+                {
+                    out += c;
+                }
+            }
+            return out;
+        }
+
+        /// INFO reply: one key=value per line
+        std::string format_info(const std::string &name, const SessionInfo &info)
+        {
+            auto jobs = [&info](JobState state)
+            {
+                auto it = info.jobs.find(state);
+                return std::to_string(it == info.jobs.end() ? 0 : it->second);
+            };
+            std::ostringstream out;
+            out << "session=" << name << "\n"
+                << "state=" << session_state_name(info.state) << "\n"
+                << "pid=" << (info.pid > 0 ? std::to_string(info.pid) : "none") << "\n"
+                << "cwd=" << escape_value(info.cwd) << "\n"
+                << "age_ms=" << info.age.count() << "\n"
+                << "idle_ms=" << info.idle.count() << "\n"
+                << "last_exit_code="
+                << (info.last_exit_code ? std::to_string(*info.last_exit_code) : "?") << "\n"
+                << "running=" << info.running << "\n"
+                << "queue_depth=" << info.queue_depth << "\n"
+                << "jobs_running=" << jobs(JobState::RUNNING) << "\n"
+                << "jobs_completed=" << jobs(JobState::COMPLETED) << "\n"
+                << "jobs_failed=" << jobs(JobState::FAILED) << "\n"
+                << "jobs_timeout=" << jobs(JobState::TIMEOUT) << "\n"
+                << "jobs_cancelled=" << jobs(JobState::CANCELLED) << "\n";
+            return out.str();
+        }
+
         /// Frames command output so that it cannot be mistaken for a protocol
         /// error: "OK <fields> exit_code=<N|?> bytes=<B>\n" followed by exactly B
         /// bytes of output. A non-empty output always ends with a newline.
@@ -580,6 +633,15 @@ namespace shelld
                 response +=
                     "  - " + session->name() + " " + session_state_name(session->state()) + "\n";
             }
+        }
+        else if (action == "INFO")
+        {
+            std::string session_name;
+            iss >> session_name;
+            std::fprintf(stderr, "[DEBUG] INFO command for session: %s\n", session_name.c_str());
+            auto session = get_session(session_name);
+            response = session ? format_info(session->name(), session->info())
+                               : "ERROR: Session not found\n";
         }
         else if (action == "EXEC")
         {
@@ -912,6 +974,8 @@ namespace shelld
                 "  CREATE <name>              - Create a new PTY session\n"
                 "  LIST                       - List sessions with their state "
                 "(ALIVE/DESYNC/DEAD)\n"
+                "  INFO <name>                - Session state, pid, cwd, activity and job "
+                "counts (key=value lines)\n"
                 "  EXEC <name> <cmd>          - Execute command in session (sync, 30s timeout)\n"
                 "                               reply: OK exit_code=<N|?> bytes=<B>, then the "
                 "output\n"

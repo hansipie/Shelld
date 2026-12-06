@@ -571,7 +571,7 @@ namespace shelld
             captures_[id] = Capture{};
         }
 
-        enqueue_command(id, command);
+        enqueue_command(id, command, {CommandOrigin::Kind::EXEC, 0});
 
         // Wait for the end marker. The timeout includes time spent queued behind
         // other commands, so the caller never blocks longer than EXEC_TIMEOUT.
@@ -640,16 +640,26 @@ namespace shelld
         return true;
     }
 
-    std::string PTYSession::enqueue_command(uint64_t marker_id, const std::string &command)
+    std::string PTYSession::enqueue_command(uint64_t marker_id, const std::string &command,
+                                            CommandOrigin origin)
     {
         std::string error;
         {
             std::lock_guard<std::mutex> lock(output_mutex_);
             error = current_error();
-            pending_.push_back(PendingCommand{marker_id, command});
+            pending_.push_back(PendingCommand{marker_id, command, origin});
         }
         dispatch_next();
         return error;
+    }
+
+    void PTYSession::record_command_end(std::optional<int> exit_code)
+    {
+        if (busy_marker_ != 0 && busy_origin_.kind != CommandOrigin::Kind::INTERNAL)
+        {
+            last_command_exit_ = exit_code;
+            last_activity_ = std::chrono::steady_clock::now();
+        }
     }
 
     void PTYSession::dispatch_next()
@@ -672,6 +682,7 @@ namespace shelld
             // Claim the shell before writing: nothing else is dispatched until
             // this command's end marker arrives.
             busy_marker_ = next.marker_id;
+            busy_origin_ = next.origin;
             termination_stage_ = 0;
             if (next.probe)
             {
@@ -694,6 +705,7 @@ namespace shelld
         std::lock_guard<std::mutex> lock(output_mutex_);
         if (busy_marker_ == next.marker_id)
         {
+            record_command_end(std::nullopt);
             busy_marker_ = 0;
         }
         if (next.probe)
@@ -770,11 +782,12 @@ namespace shelld
             {
                 active_capture_id_ = 0;
             }
+            record_command_end(std::nullopt);
             busy_marker_ = 0;
             termination_stage_ = 0;
             if (desync_reason_.empty())
             {
-                pending_.push_front(PendingCommand{++marker_counter_, ":", true});
+                pending_.push_front(PendingCommand{++marker_counter_, ":", {}, true});
             }
             scheduler_cv_.notify_all();
             return;
@@ -887,6 +900,7 @@ namespace shelld
         std::lock_guard<std::mutex> output_lock(output_mutex_);
 
         pending_.clear();
+        record_command_end(std::nullopt);
         busy_marker_ = 0;
         termination_stage_ = 0;
         active_capture_id_ = 0;
@@ -1004,6 +1018,7 @@ namespace shelld
         }
         if (busy_marker_ == marker.id)
         {
+            record_command_end(last_exit_code_);
             busy_marker_ = 0;
             termination_stage_ = 0;
             scheduler_cv_.notify_all();
@@ -1039,8 +1054,8 @@ namespace shelld
     {
         std::string new_pwd = decode_file_uri(screen_->raw_pwd());
 
-        // Validate path exists before updating
-        if (!new_pwd.empty() && access(new_pwd.c_str(), F_OK) == 0)
+        // Kept even if the directory no longer exists: the shell is still in it
+        if (!new_pwd.empty())
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (working_directory_ != new_pwd)
@@ -1154,7 +1169,7 @@ namespace shelld
         // so it never reaches the stdin of a program that is still running
         std::string safe_value = escape_shell_single_quotes(value);
         std::string error =
-            enqueue_command(++marker_counter_, "export " + key + "='" + safe_value + "'");
+            enqueue_command(++marker_counter_, "export " + key + "='" + safe_value + "'", {});
         if (!error.empty())
         {
             throw std::runtime_error(error);
@@ -1244,6 +1259,59 @@ namespace shelld
         return current_error();
     }
 
+    SessionInfo PTYSession::info()
+    {
+        state(); // Let a shell exit be handled first
+
+        std::lock_guard<std::mutex> jobs_lock(jobs_mutex_);
+        std::lock_guard<std::mutex> output_lock(output_mutex_);
+        auto now = std::chrono::steady_clock::now();
+        auto ms_since = [now](std::chrono::steady_clock::time_point since)
+        { return std::chrono::duration_cast<std::chrono::milliseconds>(now - since); };
+
+        SessionInfo info{};
+        info.state = current_state();
+        info.pid = info.state == SessionState::DEAD ? 0 : bash_pid_;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            info.cwd = working_directory_;
+        }
+        info.age = ms_since(created_at_);
+        info.last_exit_code = last_command_exit_;
+        info.queue_depth = pending_.size();
+
+        bool active = false;
+        info.running = "none";
+        if (busy_marker_ != 0)
+        {
+            switch (busy_origin_.kind)
+            {
+            case CommandOrigin::Kind::EXEC:
+                info.running = "exec";
+                active = true;
+                break;
+            case CommandOrigin::Kind::JOB:
+                info.running = "job:" + std::to_string(busy_origin_.job_id);
+                active = true;
+                break;
+            case CommandOrigin::Kind::INTERNAL:
+                info.running = "internal";
+                break;
+            }
+        }
+        for (const auto &pending : pending_)
+        {
+            active = active || pending.origin.kind != CommandOrigin::Kind::INTERNAL;
+        }
+        info.idle = active ? std::chrono::milliseconds(0) : ms_since(last_activity_);
+
+        for (const auto &[_, job] : jobs_)
+        {
+            ++info.jobs[job.state];
+        }
+        return info;
+    }
+
     // Async job execution API implementation
 
     uint64_t PTYSession::start_job(const std::string &command, std::chrono::milliseconds timeout)
@@ -1287,7 +1355,7 @@ namespace shelld
         std::fprintf(stderr, "'%s' starting job %lu: %s\n", name_.c_str(), job_id, command.c_str());
 
         // Runs as soon as the shell is free; a write failure marks the job FAILED
-        enqueue_command(marker_id, command);
+        enqueue_command(marker_id, command, {CommandOrigin::Kind::JOB, job_id});
 
         return job_id;
     }

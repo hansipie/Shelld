@@ -120,6 +120,7 @@ shelld-cli run dev 'cd /tmp && ls | head' # run a command (30s max)
 shelld-cli run dev pwd                    # → /tmp (state is kept)
 shelld-cli stream dev 'make -j8'          # long command: output streamed live
 shelld-cli bg dev 'sleep 60; echo done'   # background job, prints its ID
+shelld-cli info dev                       # state, cwd, running command, job counts
 shelld-cli jobs dev                       # list jobs
 shelld-cli follow dev 2                   # stream a job's output until it ends
 shelld-cli cancel dev 2                   # cancel a job
@@ -255,6 +256,7 @@ Simple text-based protocol over Unix socket:
 |---------|-------------|
 | `CREATE <name>` | Create a new session |
 | `LIST` | List sessions with their state: `  - <name> <ALIVE\|DESYNC\|DEAD>` |
+| `INFO <name>` | Show what a session is doing (see below) |
 | `DESTROY <name>` | Destroy a session |
 | `HELP` | Show available commands |
 | `VERSION` | Show shelld and libghostty-vt versions |
@@ -269,6 +271,22 @@ Simple text-based protocol over Unix socket:
 diagnosis (`JOB_OUTPUT`, `SCREEN`) until `DESTROY`, and `CREATE` refuses to reuse
 its name before that. The shell is never respawned automatically: its working
 directory, environment and functions would be silently lost.
+
+**INFO** returns one `key=value` per line:
+
+| Key | Value |
+|-----|-------|
+| `session`, `state` | Name and session state |
+| `pid` | Shell process, `none` once it exited |
+| `cwd` | Working directory (`$PWD`) after the last command. Backslashes are written `\\` and control characters `\xNN`, so it always fits on one line |
+| `age_ms` | Time since `CREATE` |
+| `idle_ms` | Time since the last `EXEC` or job ended, `0` while one is running or queued |
+| `last_exit_code` | Exit code of the last `EXEC` or job, `?` if unknown |
+| `running` | `none`, `exec`, `job:<id>`, or `internal` (`SETENV`, resync probe) |
+| `queue_depth` | Commands waiting for the shell |
+| `jobs_running`, `jobs_completed`, `jobs_failed`, `jobs_timeout`, `jobs_cancelled` | Tracked jobs per state |
+
+More keys may be added: ignore the ones you do not know.
 
 #### Synchronous Execution
 | Command | Description |

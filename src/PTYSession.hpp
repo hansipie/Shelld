@@ -89,6 +89,20 @@ namespace shelld
         std::optional<int> exit_code; // Set once the job has finished, if known
     };
 
+    /// What a session is doing and what it has accumulated
+    struct SessionInfo
+    {
+        SessionState state;
+        pid_t pid; // Shell process, 0 once it exited
+        std::string cwd;
+        std::chrono::milliseconds age;     // Since CREATE
+        std::chrono::milliseconds idle;    // Since the last EXEC or job ended (0 if one is active)
+        std::optional<int> last_exit_code; // Of the last EXEC or job, if it reported one
+        std::string running;               // "none", "exec", "job:<id>" or "internal"
+        size_t queue_depth;                // Commands waiting for the shell
+        std::map<JobState, size_t> jobs;   // Tracked jobs per state (absent = 0)
+    };
+
     /// Snapshot of what the session's terminal currently displays
     struct ScreenSnapshot
     {
@@ -137,6 +151,9 @@ namespace shelld
         /// its last output is read and its jobs are finalized. DESYNC and DEAD are final: the shell
         /// is never respawned, since its cwd, environment and functions are lost.
         SessionState state();
+
+        /// Returns a consistent view of the session. Waits like state().
+        SessionInfo info();
 
         /// Returns what the session's terminal currently displays (viewport only)
         ScreenSnapshot screen_snapshot();
@@ -193,12 +210,26 @@ namespace shelld
             std::optional<int> exit_code;
         };
 
+        /// Who asked for a command
+        struct CommandOrigin
+        {
+            enum class Kind
+            {
+                EXEC,
+                JOB,
+                INTERNAL // SETENV's export, resync probe: not reported as user activity
+            };
+            Kind kind{Kind::INTERNAL};
+            uint64_t job_id{0}; // JOB only
+        };
+
         /// A command waiting for the shell. Only one command is in the shell at a
         /// time, so queued commands can still be cancelled before they run.
         struct PendingCommand
         {
             uint64_t marker_id;
             std::string command;
+            CommandOrigin origin;
             bool probe{false}; // Resync probe: no capture, see escalate_termination()
         };
 
@@ -226,7 +257,12 @@ namespace shelld
         /// dispatches it right away when the shell is idle. Caller holds no lock.
         /// @return why the session cannot run it (its capture, if any, then fails),
         ///         or an empty string
-        std::string enqueue_command(uint64_t marker_id, const std::string &command);
+        std::string enqueue_command(uint64_t marker_id, const std::string &command,
+                                    CommandOrigin origin);
+
+        /// Records the end of the command in the shell, if a client asked for it.
+        /// Caller holds output_mutex_, before busy_marker_ is cleared.
+        void record_command_end(std::optional<int> exit_code);
 
         /// Sends the next queued command if the shell is idle. Caller holds no lock.
         void dispatch_next();
@@ -333,6 +369,12 @@ namespace shelld
         std::string desync_reason_;   // Non-empty once the session is out of sync
         std::string shell_exe_;       // Resolved path of the shell binary (set once)
         bool shell_confirmed_{false}; // The shell process was seen running shell_exe_
+
+        // Activity reported by info(), guarded by output_mutex_
+        CommandOrigin busy_origin_; // Of the command in the shell (busy_marker_ != 0)
+        std::optional<int> last_command_exit_;
+        const std::chrono::steady_clock::time_point created_at_{std::chrono::steady_clock::now()};
+        std::chrono::steady_clock::time_point last_activity_{created_at_};
 
         // Session state
         std::string name_;
