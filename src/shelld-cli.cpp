@@ -126,20 +126,14 @@ namespace
 
     /// Normalize daemon output: the daemon already renders it through a terminal
     /// emulator, so only stray carriage returns and trailing blank lines are
-    /// dropped (leading blank lines are real output). If complete_lines_only,
-    /// an unterminated last line is dropped.
-    std::string clean(const std::string &raw, bool complete_lines_only = false)
+    /// dropped (leading blank lines are real output).
+    std::string clean(const std::string &raw)
     {
         std::string s;
         s.reserve(raw.size());
         for (char c : raw)
             if (c != '\r')
                 s += c;
-        if (complete_lines_only)
-        {
-            auto last = s.rfind('\n');
-            s = last == std::string::npos ? "" : s.substr(0, last);
-        }
         auto e = s.find_last_not_of('\n');
         if (e == std::string::npos)
             return "";
@@ -276,11 +270,61 @@ namespace
         return w;
     }
 
-    /// Poll a job, printing new output as it arrives. Returns 0 if COMPLETED,
-    /// the job's exit code if it FAILED with a known one, else 1.
+    std::vector<std::string> split_lines(const std::string &s)
+    {
+        std::vector<std::string> lines;
+        if (s.empty())
+            return lines;
+        size_t start = 0;
+        for (;;)
+        {
+            auto nl = s.find('\n', start);
+            if (nl == std::string::npos)
+            {
+                lines.push_back(s.substr(start));
+                return lines;
+            }
+            lines.push_back(s.substr(start, nl - start));
+            start = nl + 1;
+        }
+    }
+
+    /// Number of lines the job's scrollback dropped from the top between two
+    /// snapshots (it keeps ~16 MiB): the smallest d such that the old lines
+    /// from d on start the new snapshot. The last old line may have been
+    /// rewritten since, so it is not compared. 0 if no shift fits.
+    size_t dropped_lines(const std::vector<std::string> &old, const std::vector<std::string> &now)
+    {
+        // The 16 MiB scrollback holds thousands of 120-column rows: below this
+        // size, a changed first line is a rewrite, not a drop.
+        constexpr size_t kMinLinesForDrop = 1000;
+        if (old.size() < kMinLinesForDrop || now.empty() || old[0] == now[0])
+            return 0;
+        size_t candidates = 0;
+        for (size_t d = 1; d < old.size() && candidates < 64; ++d)
+        {
+            if (old[d] != now[0])
+                continue;
+            ++candidates;
+            size_t n = std::min(old.size() - d, now.size());
+            bool match = true;
+            for (size_t i = 1; i < n && match; ++i)
+                match = d + i == old.size() - 1 || old[d + i] == now[i];
+            if (match)
+                return d;
+        }
+        return 0;
+    }
+
+    /// Poll a job, printing its output as it changes. The daemon returns a
+    /// snapshot of the job's terminal, not an append-only log, so snapshots are
+    /// compared line by line: a new line is printed, and so is a line rewritten
+    /// in place (a progress bar shows its successive states, one per poll).
+    /// Returns 0 if COMPLETED, the job's exit code if it FAILED with a known
+    /// one, else 1.
     int follow(const std::string &session, const std::string &job, double interval_s)
     {
-        size_t printed = 0;
+        std::vector<std::string> shown; // Last snapshot, line by line
         std::string state;
         std::optional<int> exit_code;
         for (;;)
@@ -302,15 +346,16 @@ namespace
                 if (!reply->state.empty())
                     state = reply->state;
                 exit_code = reply->exit_code;
-                // Output is cumulative: print only the new complete lines.
-                std::string body = clean(reply->output, state == "RUNNING");
-                if (body.size() > printed)
+                std::vector<std::string> lines = split_lines(clean(reply->output));
+                size_t dropped = dropped_lines(shown, lines);
+                for (size_t i = 0; i < lines.size(); ++i)
                 {
-                    size_t from = printed == 0 ? 0 : printed + 1; // skip the '\n' already printed
-                    if (from < body.size())
-                        std::cout << body.substr(from) << '\n' << std::flush;
-                    printed = body.size();
+                    size_t old = i + dropped;
+                    if (old >= shown.size() || shown[old] != lines[i])
+                        std::cout << lines[i] << '\n';
                 }
+                std::cout << std::flush;
+                shown = std::move(lines);
             }
 
             if (state != "RUNNING")
@@ -344,6 +389,7 @@ namespace
               "                              exit code (30s max)\n"
               "  bg <session> <cmd...>       Start a background job, print its ID\n"
               "  stream <session> <cmd...>   Start a job and stream its output until it ends\n"
+              "                              (a line rewritten in place is printed again)\n"
               "  env <session> <KEY> <VAL>   Set an environment variable\n"
               "  int <session>               Send Ctrl-C to the session\n"
               "\n"

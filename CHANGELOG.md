@@ -47,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `shelld-cli stream`/`follow` (and `:follow`, `:stream`) compare output
+  snapshots line by line instead of by byte offset (#6). A line rewritten in
+  place (`\r` progress bars, erased lines) is printed again with its new
+  content; before, it was never reprinted, and a line rewritten shorter hid
+  every line after it. Lines dropped from the top of the scrollback are no
+  longer printed twice.
+
 - `INTERRUPT` stops the running command. It signalled bash's process group,
   which does not contain the command under job control (#3).
 - Interrupting, cancelling or timing out a command that runs in bash itself
