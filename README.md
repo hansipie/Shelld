@@ -257,7 +257,7 @@ Simple text-based protocol over Unix socket:
 | `CREATE <name>` | Create a new session |
 | `LIST` | List sessions with their state: `  - <name> <ALIVE\|DESYNC\|DEAD>` |
 | `INFO <name>` | Show what a session is doing (see below) |
-| `DESTROY <name>` | Destroy a session |
+| `DESTROY <name>` | Destroy a session and kill all its processes |
 | `HELP` | Show available commands |
 | `VERSION` | Show shelld and libghostty-vt versions |
 | `EXIT` | Stop the daemon |
@@ -272,6 +272,15 @@ diagnosis (`JOB_OUTPUT`, `SCREEN`) until `DESTROY`, and `CREATE` refuses to reus
 its name before that. The shell is never respawned automatically: its working
 directory, environment and functions would be silently lost.
 
+**A session owns every process started in it**, background ones included. `DESTROY`
+and a daemon shutdown send them SIGHUP, then SIGKILL to those still there after 1 s:
+`nohup` and `disown` do not protect a process. `DESTROY` answers once they are gone.
+To start something that must outlive the session, detach it explicitly:
+`setsid my_server >/tmp/server.log 2>&1 &`. The daemon may not be
+allowed to kill a program running as another user (`sudo`): the session is destroyed
+anyway, and the reply says how many processes are left (those hidden from the daemon
+by a `/proc` mounted with `hidepid=2` are not counted).
+
 **INFO** returns one `key=value` per line:
 
 | Key | Value |
@@ -284,6 +293,7 @@ directory, environment and functions would be silently lost.
 | `last_exit_code` | Exit code of the last `EXEC` or job, `?` if unknown |
 | `running` | `none`, `exec`, `job:<id>`, or `internal` (`SETENV`, resync probe) |
 | `queue_depth` | Commands waiting for the shell |
+| `processes` | Processes of the session besides the shell, background ones included (`?` if `/proc` is not usable) |
 | `jobs_running`, `jobs_completed`, `jobs_failed`, `jobs_timeout`, `jobs_cancelled` | Tracked jobs per state |
 
 More keys may be added: ignore the ones you do not know.

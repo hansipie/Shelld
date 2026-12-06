@@ -100,6 +100,7 @@ namespace shelld
         std::optional<int> last_exit_code; // Of the last EXEC or job, if it reported one
         std::string running;               // "none", "exec", "job:<id>" or "internal"
         size_t queue_depth;                // Commands waiting for the shell
+        std::optional<size_t> processes;   // Besides the shell, nullopt if unknown
         std::map<JobState, size_t> jobs;   // Tracked jobs per state (absent = 0)
     };
 
@@ -126,6 +127,15 @@ namespace shelld
         PTYSession(const PTYSession &) = delete;
         PTYSession &operator=(const PTYSession &) = delete;
 
+        /// Kills every process of the session: SIGHUP, then SIGKILL for those left
+        /// after a grace period. A session owns what was started in it, `nohup` and
+        /// `disown` included; only a process that called setsid() escapes. Pending
+        /// EXECs fail, and no command is accepted any more. Blocks until it is
+        /// done (a few seconds at most); later calls return at once.
+        /// @return number of processes that could not be killed (e.g. sudo), nullopt
+        ///         if the processes of the session cannot be listed
+        std::optional<size_t> terminate();
+
         /// Returns the session name
         const std::string &name() const { return name_; }
 
@@ -144,7 +154,9 @@ namespace shelld
         /// background jobs are left alone).
         bool interrupt();
 
-        /// Returns true if the shell process still exists
+        /// Returns true until the shell process exits. It stays a zombie until the
+        /// session is destroyed, so that its pid, which is also the id of the
+        /// kernel session, cannot be reused by an unrelated process.
         bool is_alive() const;
 
         /// Returns the state of the session. If the shell just exited, waits until
@@ -285,6 +297,12 @@ namespace shelld
         /// Signals the foreground program (Ctrl+C equivalent for SIGINT).
         void signal_foreground(int signum);
 
+        /// Sends a signal to every process of the session, shell included
+        void signal_session(int signum) const;
+
+        /// Number of live processes of the session, shell included (nullopt: unknown)
+        std::optional<size_t> count_processes() const;
+
         /// Stops dispatching for good: the shell no longer answers our markers.
         /// Queued commands fail, later ones are refused. Caller holds output_mutex_.
         void enter_desync(const std::string &reason);
@@ -346,6 +364,9 @@ namespace shelld
         std::unique_ptr<std::thread> reader_thread_;
         std::atomic<bool> stopping_{false};
         std::atomic<bool> shell_running_{false};
+        std::atomic<bool> terminating_{false}; // Set by terminate(): no more commands
+        std::once_flag terminate_once_;
+        std::optional<size_t> survivors_{0}; // Result of terminate(), written once
 
         // Terminal emulation state, all guarded by output_mutex_
         std::mutex output_mutex_;

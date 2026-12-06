@@ -91,7 +91,7 @@ echo "EXIT" | nc -U /tmp/shelld.sock
 ```
 src/
 ├── CMakeLists.txt       # Build configuration
-├── main.cpp             # Entry point, signal handlers (SIGPIPE, SIGCHLD)
+├── main.cpp             # Entry point, options, signal handlers
 ├── Daemon.hpp/cpp       # Unix socket listener, session map, command dispatch
 ├── PTYSession.hpp/cpp   # PTY shell session, job tracking, reader thread
 ├── VirtualTerminal.hpp/cpp # RAII wrapper around a libghostty-vt terminal
@@ -209,6 +209,17 @@ fails with an error asking for `DESTROY` first.
 last_exit_code, running, queue_depth, jobs_<state>). `cwd` is escaped to stay on one
 line. Commands carry a `CommandOrigin` (EXEC, JOB, INTERNAL): SETENV's export and the
 resync probe are INTERNAL and change neither `last_exit_code` nor `idle_ms`.
+
+### Process Ownership
+A session owns every process whose kernel session id is the shell's pid (found by
+scanning `/proc/*/stat`). `PTYSession::terminate()` sends SIGHUP + SIGCONT, then
+SIGKILL (repeated) after 1s; only a process that called `setsid` escapes. `DESTROY`
+calls it explicitly, since other requests may still hold the `shared_ptr`, and
+`~Daemon` calls it on every session in parallel. The exited shell is kept as a
+zombie until the destructor (`waitid(WNOWAIT)`, no SIGCHLD reaping), so its pid
+cannot be reused while the session may still signal it. Other processes are signalled
+through a pidfd checked after opening (Linux >= 5.3). As PID 1, `main` forks: PID 1
+stays a minimal init that reaps orphans, and the daemon runs in the child.
 
 ### SCREEN
 `SCREEN <name>` returns a header `# screen=primary|alternate cols=C rows=R cursor=X,Y`

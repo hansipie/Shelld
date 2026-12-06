@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A session owns every process started in it (#10): `DESTROY` and a daemon
+  shutdown also kill the ones started with `nohup` or `disown` (SIGHUP, then
+  SIGKILL after 1 s). Use `setsid` for a process that must outlive the session.
+  `DESTROY` answers once they are gone, and pending `EXEC`s of that session fail
+  at once. `INFO` shows the number of `processes`.
+- The pid of an exited shell stays reserved until its session is destroyed, so
+  `DESTROY` can no longer signal an unrelated process that reused it.
 - `LIST` shows the state of each session: `  - <name> ALIVE`, `DESYNC` or `DEAD`
   (#7). A dead session keeps its jobs and last screen until `DESTROY`, and
   `CREATE` on its name fails with an error that says so. `SETENV` on a dead

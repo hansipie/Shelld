@@ -28,15 +28,48 @@ namespace
         errno = saved_errno;
     }
 
-    extern "C" void sigchld_handler(int)
+    /// As PID 1 (container entrypoint), we would adopt the orphans of every session
+    /// and have to reap them, while session shells must not be reaped early (see
+    /// PTYSession::is_alive). So PID 1 stays a minimal init, which reaps everything
+    /// and forwards SIGINT/SIGTERM, and the daemon runs in a child.
+    /// Returns in the daemon only.
+    void split_from_init()
     {
-        // Reap zombie child processes
-        int saved_errno = errno;
-        while (waitpid(-1, nullptr, WNOHANG) > 0)
+        sigset_t signals, previous;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGCHLD);
+        sigaddset(&signals, SIGINT);
+        sigaddset(&signals, SIGTERM);
+        sigprocmask(SIG_BLOCK, &signals, &previous);
+
+        pid_t daemon = fork();
+        if (daemon <= 0)
         {
-            // Continue reaping
+            sigprocmask(SIG_SETMASK, &previous, nullptr);
+            if (daemon < 0)
+            {
+                std::cerr << "Warning: cannot fork from PID 1: " << strerror(errno) << std::endl;
+            }
+            return;
         }
-        errno = saved_errno;
+
+        while (true)
+        {
+            int signum = sigwaitinfo(&signals, nullptr);
+            if (signum == SIGINT || signum == SIGTERM)
+            {
+                kill(daemon, signum);
+            }
+            int status = 0;
+            pid_t pid = 0;
+            while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+            {
+                if (pid == daemon)
+                {
+                    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+                }
+            }
+        }
     }
 
     void install_handler(int signal_number, void (*handler)(int), int flags)
@@ -61,6 +94,15 @@ int main(int argc, char *argv[])
         return 0;
     }
 
+    // Reset SIGCHLD: if it was inherited as ignored, the kernel would reap the
+    // session shells and free their pids too early. Each session reaps its own.
+    std::signal(SIGCHLD, SIG_DFL);
+
+    if (getpid() == 1)
+    {
+        split_from_init();
+    }
+
     // Graceful shutdown on SIGINT/SIGTERM
     install_handler(SIGINT, termination_handler, SA_RESTART);
     install_handler(SIGTERM, termination_handler, SA_RESTART);
@@ -68,9 +110,6 @@ int main(int argc, char *argv[])
     // Ignore SIGPIPE to prevent daemon termination when writing to closed sockets.
     // Session shells restore the default disposition before exec.
     std::signal(SIGPIPE, SIG_IGN);
-
-    // Reap zombie processes
-    install_handler(SIGCHLD, sigchld_handler, SA_RESTART | SA_NOCLDSTOP);
 
     std::string socket_path = "/tmp/shelld.sock";
     bool legacy_replies = false;
