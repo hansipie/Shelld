@@ -2,6 +2,12 @@
 
 Shelld is a persistent shell daemon in C++17. It maintains bash sessions via PTY across client connections, accessible through a Unix socket protocol.
 
+It is a **persistent command session, not a persistent terminal** (decided in #11):
+complete non-interactive commands, persistent context, framed output and exit codes.
+Do not add a way to type into a running program (`SEND_INPUT`, `RESIZE`): it would
+interleave with the command queue and break end-of-command detection. `SCREEN`
+observes and `INTERRUPT` stops, nothing more.
+
 ## Build Commands
 
 Requires **libghostty-vt ≥ 1.0** (terminal emulation, linked statically).
@@ -104,7 +110,7 @@ src/
 
 ### Key Design Decisions
 - Unix socket IPC (fast, secure via filesystem permissions)
-- PTY-based sessions for full shell behavior (interactive programs, job control)
+- PTY-based sessions for full shell behavior (programs see a real terminal, job control)
 - One reader thread per session feeds PTY output to libghostty-vt terminals (see below)
 - One scheduler thread per session: dispatches queued commands, collects job
   results and enforces timeouts (wakes on each end marker, polls every 200ms)
@@ -236,7 +242,7 @@ Jobs of an ALIVE session are auto-cleaned after 1 hour. Default timeout: 10 minu
   is printed again (one state per poll)
 - **One command at a time per session**: a long job delays later EXEC/jobs of the
   same session (use several sessions for parallelism)
-- **No interactive stdin**: Cannot respond to prompts; a program ignoring SIGINT
+- **No interactive stdin** (by design): Cannot respond to prompts; a program ignoring SIGINT
   (e.g. `less`) is only stopped by the SIGTERM/SIGKILL escalation (3-6s)
 - **Single-line requests**: multi-line requests are rejected; write the
   commands to a script file and run it

@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Documented the scope of the project (#11): Shelld is a persistent command
+  session, not a persistent terminal. No command will type into a running program
+  or resize a session.
 - A session owns every process started in it (#10): `DESTROY` and a daemon
   shutdown also kill the ones started with `nohup` or `disown` (SIGHUP, then
   SIGKILL after 1 s). Use `setsid` for a process that must outlive the session.
