@@ -19,7 +19,10 @@ namespace shelld
     class Daemon
     {
     public:
-        explicit Daemon(const std::string &socket_path);
+        /// @param legacy_replies Answer EXEC and JOB_OUTPUT with the bare output, as
+        ///        before 3.0.0, instead of an "OK exit_code=... bytes=..." header.
+        ///        Kept for one release so that clients can migrate.
+        explicit Daemon(const std::string &socket_path, bool legacy_replies = false);
         ~Daemon();
 
         // Non-copyable
@@ -59,6 +62,7 @@ namespace shelld
         void cleanup_finished_handlers();
 
         std::string socket_path_;
+        bool legacy_replies_;
         std::unique_ptr<UnixSocket> socket_;
         int wake_pipe_[2]{-1, -1};
 

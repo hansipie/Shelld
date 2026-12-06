@@ -414,8 +414,13 @@ JOB_OUTPUT <session_name> <job_id> [partial]
 - `partial` (optional): If specified, returns accumulated output even if job is still RUNNING
 
 **Returns**:
-- The accumulated output (may be empty)
+- A header line `OK state=<STATE> exit_code=<N|?> bytes=<B>`, then exactly `B`
+  bytes of output (may be empty). `exit_code=?` while the job runs, or if the
+  shell did not report it. Output that starts with `ERROR:` stays after the
+  header, so it is never confused with a daemon error.
 - For RUNNING jobs without `partial` flag: `ERROR: Job not found or not ready`
+- A daemon started with `--legacy-replies` returns the bare output (pre-3.0
+  format, deprecated)
 
 **Behavior**:
 - Without `partial`: Only returns output for finished jobs (COMPLETED, TIMEOUT, CANCELLED)
@@ -426,11 +431,13 @@ JOB_OUTPUT <session_name> <job_id> [partial]
 ```bash
 # Get partial output while running
 $ echo "JOB_OUTPUT build 1 partial" | nc -U /tmp/shelld.sock
+> OK state=RUNNING exit_code=? bytes=44
 > webpack building...
 > compiling src/main.ts
 
 # Get final output after completion
 $ echo "JOB_OUTPUT build 1" | nc -U /tmp/shelld.sock
+> OK state=COMPLETED exit_code=0 bytes=68
 > webpack building...
 > compiling src/main.ts
 > build successful in 42s
@@ -1112,7 +1119,8 @@ void PTYSession::check_job_completion(Job& job) {
 CREATE <name>                   Create session first
 EXEC_ASYNC <sess> <cmd>         → OK: Job <id>
 JOB_STATUS <sess> <id>          → <STATE> elapsed_ms=<n> [exit_code=<n>]
-JOB_OUTPUT <sess> <id> [partial]→ <output>
+JOB_OUTPUT <sess> <id> [partial]→ OK state=<S> exit_code=<n|?> bytes=<b>
+                                  + <b> bytes of output
 JOB_LIST <sess>                 → Jobs: ...
 JOB_CANCEL <sess> <id>          → OK: Job cancelled
 JOB_CLEANUP <sess> <id>         → OK: Job removed

@@ -63,6 +63,21 @@ namespace shelld
         std::optional<int> exit_code;
     };
 
+    /// Result of a command run through EXEC
+    struct CommandResult
+    {
+        std::string output;           // Rendered output
+        std::optional<int> exit_code; // Reported through OSC 133;D (unset if unknown)
+    };
+
+    /// Output of a job, with the state it was read in
+    struct JobOutput
+    {
+        std::string output; // Final output, or what is displayed so far if RUNNING
+        JobState state;
+        std::optional<int> exit_code; // Set once the job has finished, if known
+    };
+
     /// Snapshot of what the session's terminal currently displays
     struct ScreenSnapshot
     {
@@ -90,10 +105,10 @@ namespace shelld
         const std::string &name() const { return name_; }
 
         /// Executes a command in this session
-        /// Returns std::optional with output, or std::nullopt on failure.
+        /// Returns the output and exit code, or std::nullopt on failure.
         /// On failure, @p error (if given) receives a human-readable reason.
-        std::optional<std::string> execute(const std::string &command,
-                                           std::string *error = nullptr);
+        std::optional<CommandResult> execute(const std::string &command,
+                                             std::string *error = nullptr);
 
         /// Sets an environment variable
         /// Throws std::invalid_argument if key is invalid
@@ -129,8 +144,8 @@ namespace shelld
         /// Gets the output of a job
         /// @param job_id Job ID to query
         /// @param partial If true, returns partial output for running jobs
-        /// @return Output string or nullopt if job not found or not ready
-        std::optional<std::string> get_job_output(uint64_t job_id, bool partial = false);
+        /// @return Output, state and exit code, or nullopt if job not found or not ready
+        std::optional<JobOutput> get_job_output(uint64_t job_id, bool partial = false);
 
         /// Cancels a job. A queued job is removed before it runs; the running one
         /// is interrupted (SIGINT, then SIGTERM, SIGKILL if it does not stop).
