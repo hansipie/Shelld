@@ -68,6 +68,34 @@ namespace shelld
         // EXEC blocks its caller for at most this long
         constexpr auto EXEC_TIMEOUT = std::chrono::seconds(30);
 
+        // How long the shell has to answer the resync probe sent after a command
+        // was released without its end marker
+        constexpr auto PROBE_TIMEOUT = std::chrono::seconds(5);
+
+        constexpr const char *SHELL_PATH = "/bin/bash";
+
+        /// Executable of a running process, without the " (deleted)" suffix the
+        /// kernel adds when the file was replaced (e.g. bash upgraded). Empty if
+        /// it cannot be read (process gone).
+        std::string process_exe(pid_t pid)
+        {
+            char buf[4096];
+            std::string link = "/proc/" + std::to_string(pid) + "/exe";
+            ssize_t n = readlink(link.c_str(), buf, sizeof(buf) - 1);
+            if (n <= 0)
+            {
+                return {};
+            }
+            std::string exe(buf, static_cast<size_t>(n));
+            const std::string deleted = " (deleted)";
+            if (exe.size() > deleted.size() &&
+                exe.compare(exe.size() - deleted.size(), deleted.size(), deleted) == 0)
+            {
+                exe.resize(exe.size() - deleted.size());
+            }
+            return exe;
+        }
+
         bool write_all(int fd, const char *data, size_t len)
         {
             while (len > 0)
@@ -136,6 +164,13 @@ namespace shelld
 
     PTYSession::PTYSession(const std::string &name) : name_(name)
     {
+        // Path the kernel reports in /proc/<pid>/exe for the shell: if it changes
+        // while a command runs, the command replaced the shell with `exec`
+        if (char *resolved = realpath(SHELL_PATH, nullptr))
+        {
+            shell_exe_ = resolved;
+            std::free(resolved);
+        }
 
         // Initialize working directory from HOME or /tmp
         const char *home = std::getenv("HOME");
@@ -294,7 +329,7 @@ namespace shelld
 
             // Execute bash with no rc files for clean environment.
             // --noediting: no readline, so input lines are never echoed back.
-            execl("/bin/bash", "bash", "--norc", "--noprofile", "--noediting", nullptr);
+            execl(SHELL_PATH, "bash", "--norc", "--noprofile", "--noediting", nullptr);
 
             // If execl fails
             _exit(1);
@@ -327,6 +362,19 @@ namespace shelld
 
         // Give bash a moment to start
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        // Wait (briefly) for the child to have exec'd bash, so that a first
+        // command replacing it with `exec` is detected too (see check_sync)
+        for (int i = 0; i < 50 && !shell_exe_.empty(); ++i)
+        {
+            if (process_exe(bash_pid_) == shell_exe_)
+            {
+                std::lock_guard<std::mutex> lock(output_mutex_);
+                shell_confirmed_ = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
 
         std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
         std::fprintf(stderr, "'%s' created with PID %d\n", name_.c_str(), bash_pid_);
@@ -461,7 +509,7 @@ namespace shelld
 
     std::optional<CommandResult> PTYSession::execute(const std::string &command, std::string *error)
     {
-        auto fail = [error](const char *reason) -> std::optional<CommandResult>
+        auto fail = [error](const std::string &reason) -> std::optional<CommandResult>
         {
             if (error)
             {
@@ -473,6 +521,13 @@ namespace shelld
         if (!shell_running_ || !is_alive())
         {
             return fail("session shell is not running");
+        }
+        {
+            std::lock_guard<std::mutex> lock(output_mutex_);
+            if (!desync_reason_.empty())
+            {
+                return fail(desync_error());
+            }
         }
 
         uint64_t id = ++marker_counter_;
@@ -502,7 +557,9 @@ namespace shelld
                 captures_.erase(it);
                 if (failed)
                 {
-                    return fail("the session shell exited or could not receive the command");
+                    return fail(desync_reason_.empty()
+                                    ? "the session shell exited or could not receive the command"
+                                    : desync_error());
                 }
                 return result;
             }
@@ -573,6 +630,11 @@ namespace shelld
         PendingCommand next;
         {
             std::lock_guard<std::mutex> lock(output_mutex_);
+            if (!desync_reason_.empty())
+            {
+                fail_pending(); // Queued while the session went out of sync
+                return;
+            }
             if (busy_marker_ != 0 || pending_.empty() || !shell_running_)
             {
                 return;
@@ -584,6 +646,11 @@ namespace shelld
             // this command's end marker arrives.
             busy_marker_ = next.marker_id;
             termination_stage_ = 0;
+            if (next.probe)
+            {
+                probe_marker_ = next.marker_id;
+                probe_deadline_ = std::chrono::steady_clock::now() + PROBE_TIMEOUT;
+            }
             auto cap = captures_.find(next.marker_id);
             if (cap != captures_.end())
             {
@@ -601,6 +668,11 @@ namespace shelld
         if (busy_marker_ == next.marker_id)
         {
             busy_marker_ = 0;
+        }
+        if (next.probe)
+        {
+            enter_desync("the resync probe could not be written to the shell");
+            return;
         }
         auto cap = captures_.find(next.marker_id);
         if (cap != captures_.end())
@@ -659,21 +731,101 @@ namespace shelld
             signal_foreground(SIGKILL);
             break;
         default:
-            // The shell never reported the end (e.g. `exec` replaced it): stop
-            // waiting so queued commands are not blocked forever.
-            std::fprintf(stderr, "'%s' command %lu did not report its end, releasing the shell\n",
-                         name_.c_str(), busy_marker_);
+            // The shell never reported the end (nested shell, a program that
+            // replaced it with `exec`...). Bash may not be at its prompt: before
+            // anything else is sent, a probe (empty command with its own marker)
+            // must come back, else the session goes out of sync. Late output of
+            // the released command goes to no capture.
+            std::fprintf(stderr, "'%s' command %lu did not report its end, releasing the shell%s\n",
+                         name_.c_str(), busy_marker_,
+                         desync_reason_.empty() ? " and probing it" : "");
             if (active_capture_id_ == busy_marker_)
             {
                 active_capture_id_ = 0;
             }
             busy_marker_ = 0;
             termination_stage_ = 0;
+            if (desync_reason_.empty())
+            {
+                pending_.push_front(PendingCommand{++marker_counter_, ":", true});
+            }
             scheduler_cv_.notify_all();
             return;
         }
         termination_stage_++;
         next_escalation_ = std::chrono::steady_clock::now() + TERMINATION_GRACE;
+    }
+
+    void PTYSession::enter_desync(const std::string &reason)
+    {
+        if (!desync_reason_.empty())
+        {
+            return;
+        }
+        std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
+        std::fprintf(stderr, "'%s' out of sync: %s\n", name_.c_str(), reason.c_str());
+        desync_reason_ = reason;
+        probe_marker_ = 0;
+        fail_pending();
+        scheduler_cv_.notify_all();
+    }
+
+    void PTYSession::fail_pending()
+    {
+        for (const auto &pending : pending_)
+        {
+            auto cap = captures_.find(pending.marker_id);
+            if (cap != captures_.end())
+            {
+                cap->second.started = true;
+                cap->second.finished = true;
+                cap->second.failed = true;
+            }
+        }
+        pending_.clear();
+        output_cv_.notify_all();
+    }
+
+    std::string PTYSession::desync_error() const
+    {
+        return "session is out of sync (" + desync_reason_ +
+               "): it accepts no more commands, destroy and recreate it";
+    }
+
+    void PTYSession::check_sync()
+    {
+        if (!desync_reason_.empty() || !shell_running_)
+        {
+            return;
+        }
+        if (probe_marker_ != 0 && busy_marker_ == probe_marker_ &&
+            std::chrono::steady_clock::now() >= probe_deadline_)
+        {
+            busy_marker_ = 0;
+            enter_desync("the shell did not answer after a command was released without "
+                         "reporting its end (nested shell, stdin wait...)");
+            return;
+        }
+        // A command that runs `exec` replaces bash: nothing will ever report
+        // the end of a command again. Until the child has exec'd bash, its exe
+        // is still ours, so only a change after bash was seen counts.
+        if (shell_exe_.empty() || (shell_confirmed_ && busy_marker_ == 0))
+        {
+            return;
+        }
+        std::string exe = process_exe(bash_pid_);
+        if (exe.empty())
+        {
+            return; // Gone: the shell exit path handles it
+        }
+        if (exe == shell_exe_)
+        {
+            shell_confirmed_ = true;
+        }
+        else if (shell_confirmed_)
+        {
+            enter_desync("the shell was replaced by `exec " + exe + "`");
+        }
     }
 
     void PTYSession::signal_foreground(int signum)
@@ -828,6 +980,12 @@ namespace shelld
             termination_stage_ = 0;
             scheduler_cv_.notify_all();
         }
+        if (marker.id == probe_marker_)
+        {
+            probe_marker_ = 0;
+            std::fprintf(stderr, "[DEBUG] [%s] PTYSession", get_timestamp().c_str());
+            std::fprintf(stderr, "'%s' shell answered the probe, back in sync\n", name_.c_str());
+        }
         auto it = captures_.find(marker.id);
         if (it == captures_.end())
         {
@@ -962,6 +1120,13 @@ namespace shelld
         // so it never reaches the stdin of a program that is still running
         if (shell_running_)
         {
+            {
+                std::lock_guard<std::mutex> lock(output_mutex_);
+                if (!desync_reason_.empty())
+                {
+                    throw std::runtime_error(desync_error());
+                }
+            }
             std::string safe_value = escape_shell_single_quotes(value);
             enqueue_command(++marker_counter_, "export " + key + "='" + safe_value + "'");
         }
@@ -1013,6 +1178,13 @@ namespace shelld
         if (!shell_running_ || !is_alive())
         {
             throw std::runtime_error("Session not alive");
+        }
+        {
+            std::lock_guard<std::mutex> lock(output_mutex_);
+            if (!desync_reason_.empty())
+            {
+                throw std::runtime_error(desync_error());
+            }
         }
 
         // Generate unique job ID and capture marker
@@ -1231,6 +1403,7 @@ namespace shelld
                     break;
                 }
                 escalate_termination();
+                check_sync();
             }
 
             // Bash exited but something keeps the PTY open: no EOF for the reader

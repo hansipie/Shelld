@@ -133,7 +133,14 @@ src/
   command is ever signalled
 - Termination (cancel, job timeout, EXEC timeout): SIGINT to the terminal's
   foreground process group, then SIGTERM after 3s, SIGKILL after 6s; after 9s
-  without an end marker the shell is released so the queue cannot stall
+  without an end marker the shell is released and probed: an empty command with
+  its own marker is sent first, and dispatching resumes only when its end
+  marker comes back (late output of the released command goes to no capture)
+- Out of sync: if the probe gets no answer within 5s, or if a running command
+  replaced bash with `exec` (`/proc/<pid>/exe` is no longer bash, checked by the
+  scheduler, confirmed once at startup), the session stops for good: queued
+  commands fail, EXEC/EXEC_ASYNC/SETENV return `session is out of sync (...)`,
+  and the client must destroy and recreate it
 - Job timeout counts from dispatch (queue time excluded); EXEC's 30s includes it
 - Shell exit: every unfinished job becomes `FAILED` (output kept), EXEC waiters fail
 
@@ -209,7 +216,8 @@ Auto-cleanup after 1 hour. Default timeout: 10 minutes.
 - **Single-line requests**: multi-line requests are rejected; write the
   commands to a script file and run it
 - **PROMPT_COMMAND** is read-only in sessions (it carries the end marker);
-  `exec`-ing another shell breaks markers until the 9s release
+  `exec`-ing a program puts the session out of sync at once, a nested shell
+  after the 9s release and the 5s probe (destroy and recreate it)
 - **Shutdown** waits for in-flight EXEC requests (at most their 30s timeout)
 - **Memory**: Finished job output kept in RAM until cleanup; running output bounded
   by the capture scrollback (~16 MiB, oldest lines dropped beyond)

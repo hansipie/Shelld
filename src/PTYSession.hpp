@@ -183,6 +183,7 @@ namespace shelld
         {
             uint64_t marker_id;
             std::string command;
+            bool probe{false}; // Resync probe: no capture, see escalate_termination()
         };
 
         /// Marker parsed from a private OSC sequence (OSC 6973;S|E;<id>)
@@ -229,6 +230,21 @@ namespace shelld
 
         /// Signals the foreground program (Ctrl+C equivalent for SIGINT).
         void signal_foreground(int signum);
+
+        /// Stops dispatching for good: the shell no longer answers our markers.
+        /// Queued commands fail, later ones are refused. Caller holds output_mutex_.
+        void enter_desync(const std::string &reason);
+
+        /// Fails every queued command. Caller holds output_mutex_.
+        void fail_pending();
+
+        /// Error returned to clients once the session is out of sync. Caller
+        /// holds output_mutex_.
+        std::string desync_error() const;
+
+        /// Goes out of sync if the resync probe did not come back in time, or if
+        /// the shell process was replaced by `exec`. Caller holds output_mutex_.
+        void check_sync();
 
         /// Marks every unfinished command and job as failed once the shell is gone.
         void on_shell_exit();
@@ -281,6 +297,11 @@ namespace shelld
         uint64_t busy_marker_{0};            // Sent, end marker not seen yet (0 = idle)
         int termination_stage_{0};           // 0 = none, 1 = SIGINT, 2 = SIGTERM, 3 = SIGKILL
         std::chrono::steady_clock::time_point next_escalation_;
+        uint64_t probe_marker_{0}; // Resync probe in the shell (0 = none)
+        std::chrono::steady_clock::time_point probe_deadline_;
+        std::string desync_reason_;   // Non-empty once the session is out of sync
+        std::string shell_exe_;       // Resolved path of the shell binary (set once)
+        bool shell_confirmed_{false}; // The shell process was seen running shell_exe_
 
         // Session state
         std::string name_;

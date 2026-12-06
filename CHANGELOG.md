@@ -47,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A command whose end is never reported no longer desynchronizes the session
+  (#8). After the forced release, the shell is probed with an empty command and
+  dispatching resumes only when the probe's end marker comes back; before, the
+  next command could be written into the stdin of the program that replaced
+  bash. If the probe gets no answer within 5 s (nested shell), or as soon as a
+  running command replaces bash with `exec`, the session goes out of sync:
+  queued commands fail and `EXEC`, `EXEC_ASYNC` and `SETENV` answer
+  `ERROR: ... session is out of sync (<reason>) ...` at once instead of timing
+  out. `SETENV` now reports such runtime errors instead of failing silently.
+
 - `shelld-cli stream`/`follow` (and `:follow`, `:stream`) compare output
   snapshots line by line instead of by byte offset (#6). A line rewritten in
   place (`\r` progress bars, erased lines) is printed again with its new
