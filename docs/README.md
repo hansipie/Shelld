@@ -184,7 +184,7 @@ JOB_OUTPUT <session> <id>          → OK state=<S> exit_code=<n> bytes=<b> + fu
 JOB_CLEANUP <session> <id>         → OK: Job removed
 ```
 
-**States**: RUNNING | COMPLETED | FAILED (exit code ≠ 0) | TIMEOUT | CANCELLED
+**States**: QUEUED | RUNNING | COMPLETED | FAILED (exit code ≠ 0) | TIMEOUT | CANCELLED
 
 **Default timeout**: 10 minutes (600,000 ms)
 

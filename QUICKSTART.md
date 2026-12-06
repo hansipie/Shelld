@@ -168,7 +168,7 @@ echo "JOB_STATUS mysession 4" | nc -U /tmp/shelld.sock
 ## Step 9: Run Parallel Jobs
 
 ```bash
-# Start multiple jobs at once
+# Jobs of one session run one after another
 echo "EXEC_ASYNC mysession sleep 3" | nc -U /tmp/shelld.sock  # Job 5
 echo "EXEC_ASYNC mysession sleep 2" | nc -U /tmp/shelld.sock  # Job 6
 echo "EXEC_ASYNC mysession sleep 1" | nc -U /tmp/shelld.sock  # Job 7
@@ -177,11 +177,11 @@ echo "EXEC_ASYNC mysession sleep 1" | nc -U /tmp/shelld.sock  # Job 7
 echo "JOB_LIST mysession" | nc -U /tmp/shelld.sock
 # Output:
 # Jobs:
-#   - Job 7 (RUNNING): sleep 1
-#   - Job 6 (RUNNING): sleep 2
+#   - Job 7 (QUEUED): sleep 1
+#   - Job 6 (QUEUED): sleep 2
 #   - Job 5 (RUNNING): sleep 3
 
-# Or use the parallel jobs script
+# To run them in parallel, use one session per job, as this script does
 ./examples/parallel_jobs.sh mysession "sleep 3" "sleep 2" "sleep 1"
 ```
 
@@ -292,6 +292,9 @@ JOB_CLEANUP <name> <id>                # Remove job
 
 **"ERROR: Session not found"**
 → Create session first: `echo "CREATE mysession" | nc -U /tmp/shelld.sock`
+
+**"Job stuck in QUEUED"**
+→ Another command of the same session is running: see `INFO <session>`. Use one session per job to run them in parallel
 
 **"Job stuck in RUNNING"**
 → Command is waiting for input. Use non-interactive flags (e.g., `apt-get install -y`)

@@ -154,6 +154,12 @@ namespace
         return 0;
     }
 
+    /// Job states that are not final
+    bool is_unfinished(const std::string &state)
+    {
+        return state == "QUEUED" || state == "RUNNING";
+    }
+
     /// A command reply (EXEC, JOB_OUTPUT): "OK [state=S] exit_code=<N|?> bytes=<B>\n"
     /// followed by B bytes of output. A daemon started with --legacy-replies
     /// sends the bare output instead; it is then taken as is (legacy = true).
@@ -358,7 +364,7 @@ namespace
                 shown = std::move(lines);
             }
 
-            if (state != "RUNNING")
+            if (!is_unfinished(state))
                 break;
             std::this_thread::sleep_for(std::chrono::duration<double>(interval_s));
         }
@@ -616,7 +622,7 @@ namespace
         {
             std::string st = first_word(request("JOB_STATUS " + s + " " + id));
             std::string resp =
-                request("JOB_OUTPUT " + s + " " + id + (st == "RUNNING" ? " partial" : ""));
+                request("JOB_OUTPUT " + s + " " + id + (is_unfinished(st) ? " partial" : ""));
             auto reply = parse_command_reply(resp);
             if (!reply)
                 return emit(resp);

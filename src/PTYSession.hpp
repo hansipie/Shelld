@@ -30,6 +30,8 @@ namespace shelld
     /// Job state enumeration for async command execution
     enum class JobState
     {
+        QUEUED, // Waiting for the shell. Only reported (see PTYSession::reported_state):
+                // Job::state stays RUNNING until the job is finished
         RUNNING,
         COMPLETED,
         FAILED,
@@ -84,7 +86,7 @@ namespace shelld
     /// Output of a job, with the state it was read in
     struct JobOutput
     {
-        std::string output; // Final output, or what is displayed so far if RUNNING
+        std::string output; // Final output, or what is displayed so far if unfinished
         JobState state;
         std::optional<int> exit_code; // Set once the job has finished, if known
     };
@@ -332,6 +334,10 @@ namespace shelld
 
         /// Marks every unfinished command and job as failed once the shell is gone.
         void on_shell_exit();
+
+        /// State of a job as shown to clients: QUEUED until it is sent to the shell.
+        /// Caller holds jobs_mutex_ and output_mutex_.
+        JobState reported_state(const Job &job) const;
 
         /// Renders the current output of a capture (empty if not started yet).
         /// Caller must hold output_mutex_.
